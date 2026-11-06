@@ -21,15 +21,16 @@ def test_readiness_ok_when_postgres_and_redis_are_up(client):
 
 
 @pytest.mark.django_db
-def test_readiness_503_when_redis_is_unreachable(client, settings):
-    # A real connection attempt to a port nothing listens on, not a mock.
+def test_readiness_is_degraded_but_200_when_redis_is_unreachable(client, settings):
+    # A real connection attempt to a port nothing listens on, not a mock. Bookings work
+    # without Redis, so the instance must stay in the load balancer.
     settings.REDIS_URL = "redis://127.0.0.1:1/0"
 
     response = client.get(reverse("core:health-ready"))
 
-    assert response.status_code == 503
+    assert response.status_code == 200
     assert response.json() == {
-        "status": "unavailable",
+        "status": "degraded",
         "checks": {"database": "ok", "redis": "unavailable"},
     }
 
@@ -39,7 +40,7 @@ def test_readiness_503_when_database_check_fails(client, monkeypatch):
     def broken_database():
         raise ConnectionError("could not connect to server")
 
-    monkeypatch.setitem(health.READINESS_CHECKS, "database", broken_database)
+    monkeypatch.setitem(health.CRITICAL_CHECKS, "database", broken_database)
 
     response = client.get(reverse("core:health-ready"))
 

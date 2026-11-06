@@ -30,7 +30,12 @@ def check_redis() -> None:
         client.close()
 
 
-READINESS_CHECKS = {
+# Without these, this instance can't serve requests: stop sending it traffic.
+CRITICAL_CHECKS = {
     "database": check_database,
+}
+# Without these, it still works, just slower. Every instance shares the same Redis, so
+# treating it as critical would take the whole site down over a dependency it can survive.
+OPTIONAL_CHECKS = {
     "redis": check_redis,
 }

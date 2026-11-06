@@ -132,7 +132,8 @@ class Event(TimeStampedModel):
 class Seat(models.Model):
     class Status(models.TextChoices):
         AVAILABLE = "available", "Available"
-        BOOKED = "booked", "Booked"
+        HELD = "held", "Held"  # a pending booking has it until hold_expires_at
+        BOOKED = "booked", "Booked"  # paid for (Phase 5)
 
     # CASCADE: seats have no meaning without their event. Bookings PROTECT seats, so an
     # event with bookings still can't be deleted (see apps/bookings/models.py).

@@ -1,12 +1,20 @@
+import re
+
 from .base import *  # noqa: F403
-from .base import CACHES, build_logging_config
+from .base import CACHES, REDIS_URL, build_logging_config, env
 
 DEBUG = False
 
 # Hashing passwords with PBKDF2 is deliberately slow; tests create many users.
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
-# Keep test keys apart from dev keys in the shared Redis instance.
+# A Redis database only tests use, flushed before every test (see conftest.py). Hold keys
+# are named after seat ids, and a fresh test database reuses those ids.
+REDIS_URL = env("TEST_REDIS_URL", default=re.sub(r"/\d+$", "/15", REDIS_URL))
+CACHES["default"]["LOCATION"] = REDIS_URL
 CACHES["default"]["KEY_PREFIX"] = "test"
+
+# Run tasks inline in the test process; tests don't need a broker or a worker.
+CELERY_TASK_ALWAYS_EAGER = True
 
 LOGGING = build_logging_config(level="WARNING", json_logs=False)

@@ -55,7 +55,7 @@ def test_booking_an_available_seat(client_for, customer, seat):
     assert body["event"]["id"] == seat.event_id
 
     seat.refresh_from_db()
-    assert seat.status == Seat.Status.BOOKED
+    assert seat.status == Seat.Status.HELD
     assert seat.version == 1
     assert Booking.objects.get(pk=body["id"]).user == customer
 
@@ -209,4 +209,4 @@ def test_confirmed_booking_cannot_be_cancelled_yet(client_for, customer, seat):
 
     assert response.status_code == 409
     seat.refresh_from_db()
-    assert seat.status == Seat.Status.BOOKED
+    assert seat.status == Seat.Status.HELD

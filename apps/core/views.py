@@ -16,9 +16,12 @@ def liveness(request):
 
 @require_GET
 def readiness(request):
-    """Can this instance do real work right now? Checks Postgres and Redis."""
+    """
+    Should this instance get traffic? 503 only if a critical dependency is down.
+    Redis being down is reported as "degraded" with a 200: bookings still work without it.
+    """
     results = {}
-    for name, check in health.READINESS_CHECKS.items():
+    for name, check in {**health.CRITICAL_CHECKS, **health.OPTIONAL_CHECKS}.items():
         try:
             check()
             results[name] = "ok"
@@ -27,8 +30,10 @@ def readiness(request):
             logger.exception("readiness check failed: %s", name, extra={"check": name})
             results[name] = "unavailable"
 
-    healthy = all(state == "ok" for state in results.values())
-    return JsonResponse(
-        {"status": "ok" if healthy else "unavailable", "checks": results},
-        status=200 if healthy else 503,
-    )
+    if any(results[name] != "ok" for name in health.CRITICAL_CHECKS):
+        overall, http_status = "unavailable", 503
+    elif any(state != "ok" for state in results.values()):
+        overall, http_status = "degraded", 200
+    else:
+        overall, http_status = "ok", 200
+    return JsonResponse({"status": overall, "checks": results}, status=http_status)

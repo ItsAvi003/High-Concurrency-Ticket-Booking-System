@@ -56,8 +56,32 @@ def test_100_parallel_requests_for_10_seats_sell_exactly_10(
     assert Booking.objects.count() == SEATS
     assert sorted(Booking.objects.values_list("seat_id", flat=True)) == sorted(seat_ids)
     assert set(Seat.objects.filter(event=event).values_list("status", flat=True)) == {
-        Seat.Status.BOOKED
+        Seat.Status.HELD
     }
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("strategy", [PESSIMISTIC, OPTIMISTIC])
+def test_100_parallel_requests_for_10_seats_with_redis_down(
+    settings, strategy, make_event, make_venue, make_user, client_for
+):
+    # The same guarantee with the filter gone: Postgres alone sells exactly 10.
+    settings.BOOKING_LOCK_STRATEGY = strategy
+    settings.REDIS_URL = "redis://127.0.0.1:1/0"
+    event = make_event(venue=make_venue(rows=1, seats_per_row=SEATS))
+    seat_ids = list(event.seats.values_list("pk", flat=True))
+    clients = [client_for(make_user()) for _ in range(REQUESTS)]
+    calls = [(clients[i], seat_ids[i % SEATS]) for i in range(REQUESTS)]
+
+    outcomes = run_in_parallel(
+        lambda client, seat_id: client.post(URL, {"seat": seat_id}).status_code, calls
+    )
+
+    assert [o.error for o in outcomes if o.error] == []
+    statuses = Counter(o.value for o in outcomes)
+    print(f"\n[{strategy}, redis down] {REQUESTS} requests / {SEATS} seats -> {dict(statuses)}")
+    assert statuses == {201: SEATS, 409: REQUESTS - SEATS}
+    assert Booking.objects.count() == SEATS
 
 
 def _naive_book(user, seat_id):

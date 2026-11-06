@@ -5,15 +5,26 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
+import redis
 from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.models import User
+from apps.bookings import holds
 from apps.events.models import Event, Venue
 from apps.events.services import create_event_with_seats
 
 DEFAULT_TEST_PASSWORD = "Str0ng-Test-Pass!"
+
+
+@pytest.fixture(autouse=True)
+def clean_redis(settings):
+    """Each test starts with an empty test Redis database and no remembered outage."""
+    holds.reset_circuit()
+    client = redis.Redis.from_url(settings.REDIS_URL)
+    client.flushdb()
+    client.close()
 
 
 @pytest.fixture

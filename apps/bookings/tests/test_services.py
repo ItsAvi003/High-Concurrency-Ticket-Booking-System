@@ -61,7 +61,7 @@ def test_pessimistic_books_and_bumps_version(customer, seat):
     booking = services.book_seat_pessimistic(user=customer, seat_id=seat.pk)
 
     seat.refresh_from_db()
-    assert (seat.status, seat.version) == (Seat.Status.BOOKED, 1)
+    assert (seat.status, seat.version) == (Seat.Status.HELD, 1)
     assert booking.amount == seat.price
 
 
@@ -95,7 +95,7 @@ def test_optimistic_returns_409_when_someone_else_booked_in_between(
     with pytest.raises(SeatUnavailable):
         services.book_seat_optimistic(user=customer, seat_id=seat.pk)
 
-    assert versions_read == [0, 1]  # retried once, then saw "booked" and stopped
+    assert versions_read == [0, 1]  # retried once, then saw "held" and stopped
     assert list(Booking.objects.values_list("user", flat=True)) == [rival.pk]
 
 
@@ -128,16 +128,22 @@ def test_optimistic_never_takes_a_row_lock_while_reading(customer, seat):
 # --- shared -------------------------------------------------------------------------------
 
 
-def test_repricing_bumps_version_of_available_seats_only(make_event, customer):
+def test_repricing_bumps_version_of_unpaid_seats_only(make_event, customer):
     event = make_event()
-    booked = event.seats.first()
-    services.book_seat_pessimistic(user=customer, seat_id=booked.pk)
+    held, paid = event.seats.all()[:2]
+    booking = services.book_seat_pessimistic(user=customer, seat_id=held.pk)
+    Seat.objects.filter(pk=paid.pk).update(status=Seat.Status.BOOKED)
 
     update_event(event, price=Decimal("1.00"))
 
-    booked.refresh_from_db()
-    assert booked.version == 1  # booked seat untouched by repricing
-    assert set(event.seats.exclude(pk=booked.pk).values_list("version", flat=True)) == {1}
+    paid.refresh_from_db()
+    assert (paid.version, paid.price) == (0, Decimal("499.00"))  # paid seat untouched
+    held.refresh_from_db()
+    assert (held.version, held.price) == (2, Decimal("1.00"))  # back on sale at the new price
+    booking.refresh_from_db()
+    assert booking.amount == Decimal("499.00")  # but this hold keeps its price
+    others = event.seats.exclude(pk__in=[held.pk, paid.pk])
+    assert set(others.values_list("version", flat=True)) == {1}
 
 
 def test_db_index_backstop_turns_double_booking_into_409(customer, make_user, seat):

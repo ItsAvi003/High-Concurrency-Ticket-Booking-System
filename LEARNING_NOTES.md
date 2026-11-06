@@ -336,3 +336,93 @@ Condensed revision notes, one section per phase.
 5. **What happens if the app crashes after locking the seat?** The lock lives inside the
    transaction. If the process dies or the connection drops, Postgres rolls back and releases
    it. No seat is left half-booked: the seat UPDATE and booking INSERT commit together or not at all.
+
+---
+
+## Phase 4: Seat hold with expiry
+
+### What exists
+- A pending booking is a 10-minute hold: `Booking.hold_expires_at`, `Seat.Status.HELD`,
+  `Booking.Status.EXPIRED`. `booked` now means paid (Phase 5).
+- `apps/bookings/holds.py`: Redis key `seat_hold:<seat_id>`. Claim (SET NX, 10s), promote (after
+  commit, value `booking:<id>`, EXAT the hold's end), release (compare-and-delete in Lua), and a
+  10-second circuit breaker.
+- Lazy expiry in `services.py`: a buyer who finds an expired hold retires it in their transaction.
+- `release_expired_holds` Celery task, run by beat every 60s. Worker and beat containers in compose.
+- `/health/ready/`: 503 only for Postgres; Redis down is 200 "degraded".
+- Tests use Redis database 15, flushed before each test.
+
+### Concepts
+- **Source of truth vs cache**: Redis can only say "no" early. Every "yes" goes through Postgres.
+  Ask of any cache: what happens when it is wrong in each direction? Missing key: slower.
+  Stale key: a false 409 bounded by the TTL. Neither can double-sell.
+- **Why Redis at all, then?** Rejections don't use a DB connection or queue on a row lock.
+  Benchmark, hot seat: p50 655 ms without it, 27 ms with it.
+- **TTL**: Redis deletes the key itself, with no job needed. `EX` is relative seconds, `EXAT` an
+  absolute timestamp; EXAT makes the key end when the database hold ends.
+- **SET NX**: set only if absent, atomically. The classic Redis lock primitive.
+- **Compare-and-delete in Lua**: Redis runs a script atomically. GET then DEL from Python has a gap
+  in which your key can expire and someone else's can appear, and you would delete theirs.
+- **Lazy expiry vs active expiry**: lazy checks a timestamp when someone asks, so correctness never
+  depends on a background job. Active (the sweeper) keeps displayed data accurate. Use both.
+- **Celery pieces**: broker (Redis queue) holds messages, worker runs them, beat is the clock that
+  enqueues scheduled tasks. Run exactly one beat.
+- **Periodic sweep vs a task per hold**: a sweep is simple and self-healing, since a lost run is
+  picked up by the next one. A delayed task per hold can be lost, and each one must still re-check.
+- **SKIP LOCKED**: don't wait for locked rows, just skip them. Right for background sweeps and
+  queue consumers, so they never queue behind customers.
+- **Re-check under the lock**: what you listed before locking may be out of date.
+- **Circuit breaker**: after a failure, stop calling the dependency for a while, so one outage
+  doesn't add its timeout to every request.
+- **Critical vs optional dependency**: readiness should fail only for what this instance can't
+  work without. Failing on a shared optional dependency takes down every instance at once.
+
+### Decisions and tradeoffs
+- Postgres decides; Redis and Celery are both optional. Proved live by stopping each one.
+- Claim then promote, rather than a 10-minute key up front: a crash between claim and commit
+  blocks the seat for 10 seconds, not 10 minutes.
+- Key release happens after commit: a crash in between gives false 409s until the TTL, never a
+  wrongly freed seat.
+- Repricing now covers held seats too, so a hold that expires goes back on sale at the current
+  price. Each booking's `amount` is unaffected.
+- `hold_expires_at` has a callable default, so adding the column backfilled existing rows.
+- Benchmark correction to Phase 3: pessimistic no longer beats optimistic on a hot seat (both p50
+  655 ms this run). A loser now needs a second query, to read the hold and see if it expired, and
+  this run also had the worker and beat containers competing for the machine. Treat single-run
+  differences of this size as noise; the Redis filter's 20x is the signal. Pessimistic stays
+  the default for its simplicity.
+
+### Shortcuts (and the real-world version)
+- Seat map staleness: an expired hold shows as held until swept (up to ~60s, or until someone
+  tries to buy it if Celery is down). Real: compute availability from `hold_expires_at` when
+  reading, and alert if beat stops.
+- The app clock decides expiry. Servers with skewed clocks disagree slightly. Real: NTP, or use
+  the database's `now()`.
+- One Redis instance for hold keys, broker and cache. Real: separate instances, because a broker
+  must never evict data while a cache should.
+- With Redis stopped in compose, the first request took 3.9s (DNS lookup, which the socket timeout
+  doesn't cover), and one request per cooldown pays it again. A real Redis address usually fails fast.
+- The breaker is per process and simple (no half-open state with limited trial requests).
+- The sweep query has no dedicated index yet: added in Phase 7 with EXPLAIN numbers.
+- No limit on holds per user, so one account can hold every seat for 10 minutes (a denial of
+  inventory). Rate limiting comes in Phase 6; a per-user hold cap is the real fix.
+- Worker reliability settings (acks_late, retries) come in Phase 6.
+
+### Interview Q&A
+1. **Why Redis for holds but Postgres for final state?** Redis is fast and has TTLs, but it can lose
+   data on restart and has no constraints or transactions across rows. So it's only a filter: a key
+   rejects requests early. The hold itself is a Postgres row with `hold_expires_at`, under a row
+   lock and a partial unique index. Redis being wrong makes things slower or falsely cautious, never incorrect.
+2. **What happens if Redis dies?** The first failure opens a circuit breaker and bookings go straight
+   to Postgres. Readiness reports "degraded" with a 200, so instances stay in the load balancer. A test
+   sells exactly 10 of 10 seats to 100 parallel requests with Redis unreachable. Redis restarting empty is
+   also safe: Postgres still rejects rivals for live holds.
+3. **What if the Celery worker is down?** Nothing is lost. Whether a hold is live comes from the
+   timestamp, and a buyer finding an expired hold retires it in their own transaction. The sweeper only
+   keeps the seat map accurate. I verified this by stopping worker and beat, then buying an expired seat.
+4. **Why delete the Redis key with a Lua script?** Compare-and-delete must be atomic. With GET then DEL, my
+   claim can expire between the two, another request can claim the seat, and I would delete their key. A
+   test sets someone else's value and asserts my release leaves it alone.
+5. **How do you stop the sweeper freeing a seat that was just re-bought?** It takes the seat lock with
+   SKIP LOCKED, re-reads the booking under the lock, and only acts if it's still pending and overdue. A
+   test races 20 buyers against 5 sweepers: exactly one active booking, and the old hold is expired.

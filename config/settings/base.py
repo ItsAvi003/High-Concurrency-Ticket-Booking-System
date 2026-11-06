@@ -128,6 +128,30 @@ REST_FRAMEWORK = {
 # SELECT ... FOR UPDATE) or "optimistic" (version check, retry). See apps/bookings/services.py.
 BOOKING_LOCK_STRATEGY = env.str("BOOKING_LOCK_STRATEGY", default="pessimistic")
 BOOKING_OPTIMISTIC_MAX_ATTEMPTS = 3
+# How long a pending booking keeps its seat while the user pays.
+BOOKING_HOLD_SECONDS = env.int("BOOKING_HOLD_SECONDS", default=600)
+# Redis claim lifetime before the database commit. Short, so a crash between the claim
+# and the commit blocks the seat for seconds, not for a whole hold.
+BOOKING_CLAIM_SECONDS = 10
+# After a Redis failure, skip Redis for this long instead of paying its timeout per request.
+BOOKING_REDIS_COOLDOWN_SECONDS = 10
+
+# --- Celery -----------------------------------------------------------------------
+# Separate Redis database from the hold keys, so flushing one never touches the other.
+CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://redis:6379/1")
+CELERY_TASK_IGNORE_RESULT = True  # nothing reads task results, so don't store them
+CELERY_TIMEZONE = "UTC"
+# Keep our logging config instead of letting the worker replace the root logger.
+CELERY_WORKER_HIJACK_ROOT_LOGGER = False
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_BEAT_SCHEDULE = {
+    "release-expired-holds": {
+        "task": "apps.bookings.tasks.release_expired_holds",
+        "schedule": 60.0,
+        # If workers were down, drop old sweeps rather than running a pile of them.
+        "options": {"expires": 60},
+    },
+}
 
 # --- JWT (SimpleJWT) ------------------------------------------------------------
 SIMPLE_JWT = {

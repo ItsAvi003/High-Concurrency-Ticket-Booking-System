@@ -34,8 +34,9 @@ def create_event_with_seats(*, organizer, venue, price, **fields) -> Event:
 @transaction.atomic
 def update_event(event: Event, **changes) -> Event:
     """
-    Apply changes. A new price applies to seats that are still available; booked seats
-    keep their price, and the Booking row stores the amount actually charged.
+    Apply changes. A new price applies to every seat that isn't paid for, including held
+    ones: if a hold expires, the seat goes back on sale at the current price. A pending
+    booking keeps the amount copied when it was created, as does a paid one.
     """
     price_changed = "price" in changes and changes["price"] != event.price
     for field, value in changes.items():
@@ -43,7 +44,7 @@ def update_event(event: Event, **changes) -> Event:
     event.save()
     if price_changed:
         # Bump version so an optimistic booking that read the old price fails and re-reads.
-        event.seats.filter(status=Seat.Status.AVAILABLE).update(
+        event.seats.exclude(status=Seat.Status.BOOKED).update(
             price=event.price, version=F("version") + 1
         )
     return event

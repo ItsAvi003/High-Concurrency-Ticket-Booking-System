@@ -26,6 +26,9 @@ from apps.bookings.models import Booking
 from apps.events.models import Event, Venue
 from apps.events.services import create_event_with_seats
 
+# The real entry point: Redis filter in front of the configured strategy.
+WITH_REDIS = "redis+db"
+
 
 class _CountConflicts(logging.Handler):
     """Counts the 'optimistic booking conflict' log lines, i.e. wasted attempts."""
@@ -58,7 +61,7 @@ class Command(BaseCommand):
         rows = []
         try:
             for scenario, seat_count in scenarios:
-                for strategy in (services.PESSIMISTIC, services.OPTIMISTIC):
+                for strategy in (services.PESSIMISTIC, services.OPTIMISTIC, WITH_REDIS):
                     results = [
                         self._run_round(run_id, organizer, users, strategy, seat_count)
                         for _ in range(rounds)
@@ -83,11 +86,11 @@ class Command(BaseCommand):
             status=Event.Status.PUBLISHED,
         )  # fmt: skip
         seat_ids = list(event.seats.values_list("pk", flat=True))
-        book = (
-            services.book_seat_pessimistic
-            if strategy == services.PESSIMISTIC
-            else services.book_seat_optimistic
-        )
+        book = {
+            services.PESSIMISTIC: services.book_seat_pessimistic,
+            services.OPTIMISTIC: services.book_seat_optimistic,
+            WITH_REDIS: services.book_seat,
+        }[strategy]
         calls = [(user, seat_ids[i % seat_count]) for i, user in enumerate(users)]
 
         conflicts = _CountConflicts()

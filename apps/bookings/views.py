@@ -16,7 +16,8 @@ class BookingViewSet(
     viewsets.GenericViewSet,
 ):
     """
-    POST /bookings/              {"seat": <id>} -> 201 booking | 409 seat taken | 400 not bookable
+    POST /bookings/              {"seat": <id>} -> 201 pending booking, holding the seat
+                                 | 409 seat taken | 400 not bookable
     GET  /bookings/              your bookings (admins: everyone's)
     GET  /bookings/<id>/
     POST /bookings/<id>/cancel/  free the seat (pending bookings only, for now)

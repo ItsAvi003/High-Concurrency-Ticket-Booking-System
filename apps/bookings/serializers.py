@@ -30,5 +30,14 @@ class BookingSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Booking
-        fields = ["id", "status", "amount", "seat", "event", "created_at", "updated_at"]
+        fields = [
+            "id",
+            "status",
+            "amount",
+            "hold_expires_at",
+            "seat",
+            "event",
+            "created_at",
+            "updated_at",
+        ]
         read_only_fields = fields

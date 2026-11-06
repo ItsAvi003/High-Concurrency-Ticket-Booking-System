@@ -5,14 +5,14 @@ The race we must prevent ("check-then-act"):
 
     request A: SELECT seat 7 -> available
     request B: SELECT seat 7 -> available        <- both checks pass
-    request A: UPDATE seat 7 -> booked; INSERT booking
-    request B: UPDATE seat 7 -> booked; INSERT booking   <- seat sold twice
+    request A: UPDATE seat 7 -> held; INSERT booking
+    request B: UPDATE seat 7 -> held; INSERT booking   <- seat sold twice
 
 Two strategies, chosen by settings.BOOKING_LOCK_STRATEGY:
 
 PESSIMISTIC (assume conflicts will happen; prevent them)
     SELECT ... FOR UPDATE locks the seat row until our transaction ends. B's SELECT
-    blocks until A commits, then sees status=booked and gets a clean 409.
+    blocks until A commits, then sees status=held and gets a clean 409.
     + Simple to reason about, no retries.
     - Requests for the same seat queue up and hold a DB connection while waiting.
 
@@ -26,6 +26,14 @@ OPTIMISTIC (assume conflicts are rare; detect them)
 Either way, the partial unique index booking_one_active_per_seat (Phase 2) is the
 final guarantee: if this code ever had a bug, Postgres still refuses a second active
 booking for the seat.
+
+Holds: a booking starts PENDING and owns the seat until hold_expires_at. Whether a hold is
+live is decided by that column alone, at the moment someone asks:
+
+    Redis (holds.py)    fast early "no". Optional.
+    Celery sweeper      tidies expired holds so the seat map is accurate. Optional.
+    Postgres            the answer. A buyer who finds an expired hold retires it on the
+                        spot, so seats stay sellable even if Redis and Celery are both down.
 """
 
 import logging
@@ -36,6 +44,7 @@ from django.db.models import F
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
+from apps.bookings import holds
 from apps.bookings.exceptions import (
     BookingNotCancellable,
     EventNotBookable,
@@ -52,7 +61,28 @@ OPTIMISTIC = "optimistic"
 
 
 def book_seat(*, user, seat_id: int) -> Booking:
-    """Entry point used by the API. Dispatches to the configured locking strategy."""
+    """
+    Entry point used by the API. Call it outside any transaction: the strategy functions
+    must have committed before the Redis key is promoted.
+    """
+    claim = holds.try_claim(seat_id)
+    if claim.taken:
+        raise SeatUnavailable()  # rejected without using a database connection
+
+    try:
+        booking = _book_with_configured_strategy(user=user, seat_id=seat_id)
+    except Exception:
+        # We lost in Postgres, or something failed: don't let our claim block others.
+        if claim.token:
+            holds.release_claim(seat_id, claim.token)
+        raise
+
+    if claim.token:
+        holds.promote(seat_id, claim.token, booking)
+    return booking
+
+
+def _book_with_configured_strategy(*, user, seat_id: int) -> Booking:
     strategy = settings.BOOKING_LOCK_STRATEGY
     if strategy == PESSIMISTIC:
         return book_seat_pessimistic(user=user, seat_id=seat_id)
@@ -79,9 +109,10 @@ def book_seat_pessimistic(*, user, seat_id: int) -> Booking:
         raise NotFound("Seat not found.") from None
 
     # From here until COMMIT, no other transaction can lock, update or delete this seat.
-    _ensure_bookable(seat)
-    Seat.objects.filter(pk=seat.pk).update(status=Seat.Status.BOOKED, version=F("version") + 1)
-    return _create_booking(user=user, seat=seat)
+    _ensure_event_open(seat.event)
+    stale_hold = _find_stale_hold_or_raise(seat)
+    Seat.objects.filter(pk=seat.pk).update(status=Seat.Status.HELD, version=F("version") + 1)
+    return _create_booking(user=user, seat=seat, stale_hold=stale_hold)
 
 
 # --- Optimistic -------------------------------------------------------------------------
@@ -91,20 +122,21 @@ def book_seat_optimistic(*, user, seat_id: int) -> Booking:
     max_attempts = settings.BOOKING_OPTIMISTIC_MAX_ATTEMPTS
     for attempt in range(1, max_attempts + 1):
         seat = _read_seat(seat_id)  # plain SELECT, no lock
-        _ensure_bookable(seat)  # if someone already booked it, fail fast with 409
+        _ensure_event_open(seat.event)
+        stale_hold = _find_stale_hold_or_raise(seat)  # someone has it? fail fast with 409
 
         with transaction.atomic():
             # The compare-and-swap. Postgres evaluates the WHERE against the latest
             # committed row (waiting briefly if another UPDATE on this row is in flight),
             # so only one of several concurrent writers can match version=<old>.
             updated = Seat.objects.filter(pk=seat.pk, version=seat.version).update(
-                status=Seat.Status.BOOKED, version=F("version") + 1
+                status=Seat.Status.HELD, version=F("version") + 1
             )
             if updated == 1:
-                return _create_booking(user=user, seat=seat)
+                return _create_booking(user=user, seat=seat, stale_hold=stale_hold)
 
-        # 0 rows: the seat changed since we read it (booked, repriced, ...). Loop and
-        # re-read; usually the next read shows it's booked and we return a clean 409.
+        # 0 rows: the seat changed since we read it (held, repriced, ...). Loop and
+        # re-read; usually the next read shows it's held and we return a clean 409.
         logger.info(
             "optimistic booking conflict",
             extra={"seat_id": seat_id, "attempt": attempt, "read_version": seat.version},
@@ -123,16 +155,43 @@ def _read_seat(seat_id: int) -> Seat:
 # --- Shared -----------------------------------------------------------------------------
 
 
-def _ensure_bookable(seat: Seat) -> None:
-    event = seat.event
+def _ensure_event_open(event: Event) -> None:
     if event.status != Event.Status.PUBLISHED or event.starts_at <= timezone.now():
         raise EventNotBookable()
-    if seat.status != Seat.Status.AVAILABLE:
+
+
+def _find_stale_hold_or_raise(seat: Seat) -> Booking | None:
+    """
+    Is this seat free? Raises if someone really has it. Otherwise returns None, or the
+    expired hold standing in the way, which _create_booking must retire.
+    """
+    if seat.status == Seat.Status.AVAILABLE:
+        return None
+    if seat.status == Seat.Status.BOOKED:
         raise SeatUnavailable()
 
+    hold = Booking.objects.filter(seat=seat, status=Booking.Status.PENDING).first()
+    if hold is None:
+        # The seat says held but no booking owns it. Bookings are the truth, so treat it as
+        # free: the unique index still protects us. Under the row lock, only a manual edit or
+        # a bug gets here. An optimistic read can also see it briefly, if the hold ended
+        # between our two queries; its version check then fails and it re-reads.
+        logger.warning("held seat has no pending booking", extra={"seat_id": seat.pk})
+        return None
+    if not hold.hold_expired:
+        raise SeatUnavailable()
+    return hold
 
-def _create_booking(*, user, seat: Seat) -> Booking:
-    # Runs inside the caller's transaction, right after the seat UPDATE succeeded.
+
+def _create_booking(*, user, seat: Seat, stale_hold: Booking | None) -> Booking:
+    # Runs inside the caller's transaction, right after the seat UPDATE succeeded, so this
+    # request has the seat row locked. Every writer of a pending booking's status locks that
+    # row first, so nobody can pay for or cancel the stale hold while we retire it.
+    if stale_hold is not None:
+        # Must come before the INSERT, or the partial unique index would reject it.
+        Booking.objects.filter(pk=stale_hold.pk, status=Booking.Status.PENDING).update(
+            status=Booking.Status.EXPIRED, updated_at=timezone.now()
+        )
     try:
         with transaction.atomic():  # savepoint, so a failure here can be handled cleanly
             return Booking.objects.create(user=user, seat=seat, amount=seat.price)
@@ -146,11 +205,20 @@ def _create_booking(*, user, seat: Seat) -> Booking:
 # --- Cancel -----------------------------------------------------------------------------
 
 
-@transaction.atomic
 def cancel_booking(*, booking: Booking) -> Booking:
     """
-    Cancel a pending booking and free its seat.
+    Cancel a pending booking and free its seat. The Redis key goes after the commit: if we
+    crash in between, the key's TTL removes it, and until then the seat gets false 409s.
+    """
+    with transaction.atomic():
+        booking, seat_released = _cancel_in_transaction(booking)
+    if seat_released:
+        holds.release_booking(booking.seat_id, booking.pk)
+    return booking
 
+
+def _cancel_in_transaction(booking: Booking) -> tuple[Booking, bool]:
+    """
     Locks the SEAT first, then the booking: the same order book_seat_pessimistic uses
     (seat, then the new booking row). Taking locks in one global order is what prevents
     deadlocks between a booking and a cancel touching the same seat.
@@ -161,7 +229,10 @@ def cancel_booking(*, booking: Booking) -> Booking:
     booking = Booking.objects.select_for_update().get(pk=booking.pk)  # fresh, locked copy
 
     if booking.status == Booking.Status.CANCELLED:
-        return booking  # idempotent: cancelling twice is not an error
+        return booking, False  # idempotent: cancelling twice is not an error
+    if booking.status == Booking.Status.EXPIRED:
+        # The seat may belong to someone else by now, so it must not be touched.
+        raise BookingNotCancellable("This hold has already expired.")
     if booking.status != Booking.Status.PENDING:
         # Confirmed (paid) bookings need a refund flow: Phase 5.
         raise BookingNotCancellable("Paid bookings can't be cancelled yet.")
@@ -171,4 +242,48 @@ def cancel_booking(*, booking: Booking) -> Booking:
     booking.status = Booking.Status.CANCELLED
     booking.save(update_fields=["status", "updated_at"])
     Seat.objects.filter(pk=seat.pk).update(status=Seat.Status.AVAILABLE, version=F("version") + 1)
-    return booking
+    return booking, True
+
+
+# --- Expiry -----------------------------------------------------------------------------
+
+
+def release_expired_holds(*, batch_size: int = 500) -> int:
+    """
+    Expire overdue holds and put their seats back on sale. Returns how many were released.
+
+    One short transaction per booking, so a crash loses nothing already done and a worker
+    never holds many seat locks at once. Safe to run concurrently with itself and with
+    buyers, because everything is re-checked under the seat lock. A backlog bigger than
+    batch_size drains across sweeps.
+    """
+    overdue = Booking.objects.filter(
+        status=Booking.Status.PENDING, hold_expires_at__lte=timezone.now()
+    ).order_by("hold_expires_at")
+    released = 0
+    for booking_id, seat_id in overdue.values_list("pk", "seat_id")[:batch_size]:
+        if _release_one_expired_hold(booking_id, seat_id):
+            holds.release_booking(seat_id, booking_id)
+            released += 1
+    if released:
+        logger.info("released expired holds", extra={"released": released})
+    return released
+
+
+def _release_one_expired_hold(booking_id: int, seat_id: int) -> bool:
+    with transaction.atomic():
+        # skip_locked: a buyer has this seat locked right now and will deal with the hold
+        # itself. The sweeper should never queue behind real customers.
+        seat = Seat.objects.select_for_update(skip_locked=True).filter(pk=seat_id).first()
+        if seat is None:
+            return False
+        booking = Booking.objects.select_for_update().get(pk=booking_id)
+        # What we listed may be out of date: paid, cancelled or expired since then.
+        if not booking.hold_expired:
+            return False
+        booking.status = Booking.Status.EXPIRED
+        booking.save(update_fields=["status", "updated_at"])
+        Seat.objects.filter(pk=seat_id).update(
+            status=Seat.Status.AVAILABLE, version=F("version") + 1
+        )
+    return True

@@ -1,5 +1,21 @@
 name: booking
 
+# Shared by every container that runs our code.
+x-django: &django
+  build:
+    context: .
+    dockerfile: docker/django/Dockerfile
+    args:
+      REQUIREMENTS: requirements/dev.txt
+  env_file: .env
+  volumes:
+    - .:/app
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
 services:
   db:
     image: postgres:17-alpine
@@ -27,23 +43,22 @@ services:
       retries: 10
 
   web:
-    build:
-      context: .
-      dockerfile: docker/django/Dockerfile
-      args:
-        REQUIREMENTS: requirements/dev.txt
+    <<: *django
     # Dev only: apply migrations on start, then use the auto-reloading dev server.
     command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
-    env_file: .env
-    volumes:
-      - .:/app
     ports:
       - "8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+
+  # Runs tasks. Doesn't reload on code changes: `docker compose restart worker` after edits.
+  worker:
+    <<: *django
+    command: celery -A config worker --loglevel=info --concurrency=2
+
+  # The clock: puts scheduled tasks on the queue. Run exactly one in any deployment.
+  beat:
+    <<: *django
+    # Schedule state goes in /tmp so it doesn't land in the bind-mounted source tree.
+    command: celery -A config beat --loglevel=info --schedule=/tmp/celerybeat-schedule
 
 volumes:
   postgres_data:

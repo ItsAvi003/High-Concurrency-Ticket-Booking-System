@@ -5,6 +5,7 @@ import pytest
 from django.urls import reverse
 from django.utils.module_loading import import_string
 
+from apps.core import health
 from apps.core.logging import NO_REQUEST_ID, RequestIdFilter, request_id_var
 from config.logging import build_logging_config
 
@@ -49,10 +50,13 @@ class _CapturingHandler(logging.Handler):
 
 
 @pytest.mark.django_db
-def test_djangos_own_error_log_carries_the_request_id(client, settings):
+def test_djangos_own_error_log_carries_the_request_id(client, monkeypatch):
     # Django logs 5xx responses after the middleware chain has returned; this guards
     # against resetting the id too early (it used to show up as "-").
-    settings.REDIS_URL = "redis://127.0.0.1:1/0"
+    def broken_database():
+        raise ConnectionError("could not connect to server")
+
+    monkeypatch.setitem(health.CRITICAL_CHECKS, "database", broken_database)
     handler = _CapturingHandler()
     django_request_logger = logging.getLogger("django.request")
     django_request_logger.addHandler(handler)

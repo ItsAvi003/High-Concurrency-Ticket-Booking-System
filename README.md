@@ -24,7 +24,7 @@ Send the access token as `Authorization: Bearer <token>`.
 | Method | Path             | Purpose                                         |
 |--------|------------------|-------------------------------------------------|
 | GET    | `/health/live/`  | Liveness: process is up, no dependency checks   |
-| GET    | `/health/ready/` | Readiness: Postgres and Redis reachable, or 503 |
+| GET    | `/health/ready/` | Readiness: 503 if Postgres is down; 200 "degraded" if only Redis is |
 | -      | `/admin/`        | Django admin                                    |
 | POST   | `/api/v1/auth/register/`      | Sign up (always role `user`)        |
 | POST   | `/api/v1/auth/token/`         | Login: email + password -> access + refresh JWT |
@@ -38,7 +38,7 @@ Send the access token as `Authorization: Bearer <token>`.
 | GET    | `/api/v1/events/<id>/`        | Event detail (public)               |
 | GET    | `/api/v1/events/<id>/seats/`  | Seat map (public). Filter: `status`; `page_size` up to 1000 |
 | CRUD   | `/api/v1/organizer/events/`   | Organizer's own events (admin sees all). Only drafts can be deleted |
-| POST   | `/api/v1/bookings/`           | `{"seat": id}` -> 201, 409 if taken, 400 if event not bookable |
+| POST   | `/api/v1/bookings/`           | `{"seat": id}` -> 201 and a 10-minute hold, 409 if taken, 400 if event not bookable |
 | GET    | `/api/v1/bookings/`           | Your bookings (admin: all)          |
 | POST   | `/api/v1/bookings/<id>/cancel/` | Cancel a pending booking, freeing the seat (idempotent) |
 
@@ -59,20 +59,38 @@ requests (100 threads, 100 DB connections) at 10 seats: exactly 10 x 201 and 90 
 strategies. A deliberately naive check-then-act version in the same file lets 19 of 20
 requests pass the availability check for a single seat; only the DB index stops it.
 
-`python manage.py compare_locking --requests 100 --rounds 5` (median of 5, local Docker):
+`python manage.py compare_locking --requests 100 --rounds 5` (median of 5, local Docker).
+`redis+db` is the real entry point: the Redis filter in front of the default strategy.
 
 | scenario      | strategy    | booked | 409s | retries | wall ms | p50 ms | p95 ms |
 |---------------|-------------|-------:|-----:|--------:|--------:|-------:|-------:|
-| hot seat      | pessimistic |      1 |   99 |       0 |     485 |    394 |    436 |
-| hot seat      | optimistic  |      1 |   99 |      99 |     731 |    526 |    637 |
-| 10 seats      | pessimistic |     10 |   90 |       0 |     516 |    406 |    472 |
-| 10 seats      | optimistic  |     10 |   90 |      90 |     753 |    567 |    675 |
-| no contention | pessimistic |    100 |    0 |       0 |     765 |    663 |    721 |
-| no contention | optimistic  |    100 |    0 |       0 |     793 |    654 |    740 |
+| hot seat      | pessimistic |      1 |   99 |       0 |    1035 |    655 |    942 |
+| hot seat      | optimistic  |      1 |   99 |      99 |     947 |    655 |    849 |
+| hot seat      | redis+db    |      1 |   99 |       0 |     119 |     27 |     42 |
+| 10 seats      | pessimistic |     10 |   90 |       0 |     718 |    526 |    655 |
+| 10 seats      | optimistic  |     10 |   90 |      90 |     985 |    719 |    901 |
+| 10 seats      | redis+db    |     10 |   90 |       0 |     174 |     36 |    135 |
+| no contention | pessimistic |    100 |    0 |       0 |     817 |    715 |    761 |
+| no contention | optimistic  |    100 |    0 |       0 |     870 |    691 |    796 |
+| no contention | redis+db    |    100 |    0 |       0 |     892 |    799 |    850 |
 
-Pessimistic wins under contention here: an optimistic loser's UPDATE still waits for the
-winner's row lock, then needs a second read to learn the seat is gone. Latencies include
-100 Python threads opening fresh connections at once, so compare rows, not absolutes.
+The filter makes rejections about 20x faster and costs about 10% when there is nothing to
+reject. Latencies include 100 Python threads opening fresh connections at once, so compare
+rows, not absolutes.
+
+## Holds: what each component is responsible for
+
+A booking starts `pending` and holds its seat for 10 minutes (`hold_expires_at`).
+
+| Component | Job | If it is down |
+|-----------|-----|---------------|
+| Postgres  | Decides whether a seat is held. Row lock, version check, partial unique index | No bookings: `/health/ready/` returns 503 |
+| Redis     | `seat_hold:<id>` key with a TTL: rejects doomed requests early | Bookings work through Postgres, about 20x slower to reject. Readiness says "degraded" |
+| Celery    | Every 60s, returns expired holds' seats to sale, so the seat map is accurate | Seats stay sellable: a buyer retires an expired hold on the spot. The seat map shows them as held until someone tries |
+
+`test_100_parallel_requests_for_10_seats_with_redis_down` proves exactly 10 sell with no
+Redis at all, and `test_buyers_and_sweepers_racing_for_one_expired_hold` races 20 buyers
+against 5 sweepers.
 
 ## Data model
 
@@ -89,7 +107,7 @@ Venue (rows x seats_per_row)
 - [x] Phase 1: Auth and roles
 - [x] Phase 2: Core domain models and read APIs
 - [x] Phase 3: Concurrency-safe booking
-- [ ] Phase 4: Seat hold with expiry
+- [x] Phase 4: Seat hold with expiry
 - [ ] Phase 5: Idempotent payment flow (Razorpay)
 - [ ] Phase 6: Async work and reliability
 - [ ] Phase 7: Performance
