@@ -41,6 +41,14 @@ Send the access token as `Authorization: Bearer <token>`.
 | POST   | `/api/v1/bookings/`           | `{"seat": id}` -> 201 and a 10-minute hold, 409 if taken, 400 if event not bookable |
 | GET    | `/api/v1/bookings/`           | Your bookings (admin: all)          |
 | POST   | `/api/v1/bookings/<id>/cancel/` | Cancel a pending booking, freeing the seat (idempotent) |
+| POST   | `/api/v1/payments/`           | `{"booking": id}` -> Razorpay order for Checkout (201 new, 200 existing) |
+| GET    | `/api/v1/payments/<id>/`      | Your payment's status               |
+| POST   | `/api/v1/payments/verify/`    | Checkout's signed result -> confirms the booking |
+| POST   | `/api/v1/payments/webhooks/razorpay/` | Razorpay server-to-server events (signature-checked) |
+| GET    | `/api/v1/payments/checkout/`  | DEBUG only: a page that opens real test-mode Checkout |
+
+`POST /bookings/` and `POST /payments/` accept an `Idempotency-Key` header: a retry with the
+same key replays the first response (`Idempotent-Replayed: true`) instead of acting again.
 
 ## Concurrency: selling the last seat exactly once
 
@@ -101,6 +109,41 @@ Venue (rows x seats_per_row)
               └── Booking (user, status, amount)        at most one active booking per seat
 ```
 
+## Payments (Razorpay)
+
+```
+POST /bookings/  ->  pending booking, seat held 10 min
+POST /payments/  ->  Razorpay order (one per booking, however many clicks)
+   Checkout in the browser
+     |-> POST /payments/verify/            (browser: HMAC of order_id|payment_id)
+     '-> POST /payments/webhooks/razorpay/ (Razorpay: HMAC of the raw body)
+            both -> record_capture(): lock seat, booking, payment; repeats are no-ops
+   confirmed, seat booked    |   or   refund owed -> Celery refund task
+```
+
+- Webhooks are processed exactly once: the event id is stored under a unique constraint in
+  the same transaction as its effects. Duplicates get `200 {"status": "duplicate"}`.
+- Out-of-order events are safe: a `payment.failed` arriving after a capture changes nothing.
+- Money that arrives after the hold ended: if nobody took the seat, the payer gets it; if
+  someone did, or the booking was cancelled, or the event was, the payment is refunded.
+
+**Without a Razorpay account** (`PAYMENTS_GATEWAY=fake`, the default): create the payment as
+normal, then pretend to be Razorpay:
+
+```bash
+docker compose exec web python manage.py simulate_payment <booking_id>            # capture
+docker compose exec web python manage.py simulate_payment <booking_id> --repeat 3 # retries
+docker compose exec web python manage.py simulate_payment <booking_id> --event payment.failed
+```
+
+**Real test mode**: in `.env`, set `PAYMENTS_GATEWAY=razorpay`, `RAZORPAY_KEY_ID`,
+`RAZORPAY_KEY_SECRET` (Dashboard, Test Mode, API Keys) and `RAZORPAY_WEBHOOK_SECRET`. Open
+http://localhost:8000/api/v1/payments/checkout/ and pay with card 4111 1111 1111 1111. For
+webhooks, expose port 8000 (for example `ngrok http 8000`), add
+`https://<tunnel>/api/v1/payments/webhooks/razorpay/` in Dashboard, Webhooks, with the same
+secret, and subscribe to `payment.captured`, `order.paid`, `payment.failed` and `refund.processed`.
+Automatic capture must be on (the test-mode default), since bookings are confirmed on capture.
+
 ## Progress
 
 - [x] Phase 0: Project foundation
@@ -108,7 +151,7 @@ Venue (rows x seats_per_row)
 - [x] Phase 2: Core domain models and read APIs
 - [x] Phase 3: Concurrency-safe booking
 - [x] Phase 4: Seat hold with expiry
-- [ ] Phase 5: Idempotent payment flow (Razorpay)
+- [x] Phase 5: Idempotent payment flow (Razorpay)
 - [ ] Phase 6: Async work and reliability
 - [ ] Phase 7: Performance
 - [ ] Phase 8: Production readiness

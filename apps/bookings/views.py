@@ -7,6 +7,7 @@ from apps.accounts.permissions import IsOwnerOrAdminRole
 from apps.bookings import services
 from apps.bookings.models import Booking
 from apps.bookings.serializers import BookingCreateSerializer, BookingSerializer
+from apps.core.idempotency import idempotent
 
 
 class BookingViewSet(
@@ -36,6 +37,7 @@ class BookingViewSet(
             queryset = queryset.filter(user=self.request.user)
         return queryset
 
+    @idempotent("bookings.create")
     def create(self, request, *args, **kwargs):
         payload = BookingCreateSerializer(data=request.data)
         payload.is_valid(raise_exception=True)

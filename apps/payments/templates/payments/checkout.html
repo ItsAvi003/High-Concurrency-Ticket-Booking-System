@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dev Checkout</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 16px; }
+    label { display: block; margin-top: 1rem; font-weight: 600; }
+    input, textarea { width: 100%; padding: .5rem; font: inherit; box-sizing: border-box; }
+    button { margin-top: 1rem; padding: .6rem 1.2rem; font: inherit; }
+    pre { background: #f4f4f4; padding: 1rem; white-space: pre-wrap; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h1>Dev checkout</h1>
+  <p>Development only. Gateway: <strong>{{ gateway }}</strong>.</p>
+  {% if gateway != "razorpay" %}
+    <p>The fake gateway can't open Razorpay Checkout. Create the payment here, then run
+      <code>python manage.py simulate_payment &lt;booking_id&gt;</code>.</p>
+  {% else %}
+    <p>Razorpay test mode: pay with card 4111 1111 1111 1111, any future expiry, any CVV.</p>
+  {% endif %}
+
+  <label for="token">Access token (from POST /api/v1/auth/token/)</label>
+  <textarea id="token" rows="3"></textarea>
+  <label for="booking">Booking id (from POST /api/v1/bookings/)</label>
+  <input id="booking" type="number" min="1">
+  <button id="pay">Pay</button>
+  <pre id="log"></pre>
+
+  {% if gateway == "razorpay" %}
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  {% endif %}
+  <script>
+    const log = (label, value) => {
+      document.getElementById("log").textContent += label + ": " + JSON.stringify(value, null, 2) + "\n\n";
+    };
+    const api = async (path, body, idempotencyKey) => {
+      const headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + document.getElementById("token").value.trim(),
+      };
+      if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+      const response = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) });
+      return { status: response.status, body: await response.json() };
+    };
+
+    document.getElementById("pay").addEventListener("click", async () => {
+      const booking = Number(document.getElementById("booking").value);
+      // One key per click: a network retry of this click replays instead of repeating.
+      const created = await api("/api/v1/payments/", { booking }, crypto.randomUUID());
+      log("POST /payments/ -> " + created.status, created.body);
+      if (created.status >= 300 || typeof Razorpay === "undefined") return;
+
+      const checkout = new Razorpay({
+        key: created.body.key_id,
+        order_id: created.body.provider_order_id,
+        amount: created.body.amount_paise,
+        currency: created.body.currency,
+        name: "Ticket Booking (test mode)",
+        handler: async (result) => {
+          log("Checkout result", result);
+          const verified = await api("/api/v1/payments/verify/", result);
+          log("POST /payments/verify/ -> " + verified.status, verified.body);
+        },
+      });
+      checkout.on("payment.failed", (event) => log("Checkout failed", event.error));
+      checkout.open();
+    });
+  </script>
+</body>
+</html>

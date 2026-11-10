@@ -17,4 +17,10 @@ CACHES["default"]["KEY_PREFIX"] = "test"
 # Run tasks inline in the test process; tests don't need a broker or a worker.
 CELERY_TASK_ALWAYS_EAGER = True
 
+# The real Razorpay client, with its HTTP calls intercepted by the `responses` library.
+PAYMENTS_GATEWAY = "razorpay"
+RAZORPAY_KEY_ID = "rzp_test_unittest"
+RAZORPAY_KEY_SECRET = "unittest-key-secret"
+RAZORPAY_WEBHOOK_SECRET = "unittest-webhook-secret"
+
 LOGGING = build_logging_config(level="WARNING", json_logs=False)

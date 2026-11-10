@@ -40,6 +40,7 @@ INSTALLED_APPS = [
     "apps.accounts",
     "apps.events",
     "apps.bookings",
+    "apps.payments",
 ]
 
 MIDDLEWARE = [
@@ -151,7 +152,26 @@ CELERY_BEAT_SCHEDULE = {
         # If workers were down, drop old sweeps rather than running a pile of them.
         "options": {"expires": 60},
     },
+    "purge-idempotency-keys": {
+        "task": "apps.core.tasks.purge_idempotency_keys",
+        "schedule": 24 * 60 * 60.0,
+    },
 }
+
+# --- Idempotency keys -------------------------------------------------------------
+IDEMPOTENCY_KEY_TTL_HOURS = 24
+# An unfinished request older than this is assumed crashed, and a retry may take over.
+IDEMPOTENCY_STALE_SECONDS = 60
+
+# --- Payments (Razorpay) -------------------------------------------------------------
+# "fake": no account needed; complete payments with `manage.py simulate_payment`.
+# "razorpay": real API calls, test or live depending on the keys.
+PAYMENTS_GATEWAY = env.str("PAYMENTS_GATEWAY", default="fake")
+RAZORPAY_KEY_ID = env.str("RAZORPAY_KEY_ID", default="")  # public: sent to the browser
+RAZORPAY_KEY_SECRET = env.str("RAZORPAY_KEY_SECRET", default="")  # signs Checkout callbacks
+# Set in Dashboard > Webhooks. Empty means every webhook is rejected (fail closed).
+RAZORPAY_WEBHOOK_SECRET = env.str("RAZORPAY_WEBHOOK_SECRET", default="")
+PAYMENTS_CURRENCY = "INR"
 
 # --- JWT (SimpleJWT) ------------------------------------------------------------
 SIMPLE_JWT = {

@@ -426,3 +426,95 @@ Condensed revision notes, one section per phase.
 5. **How do you stop the sweeper freeing a seat that was just re-bought?** It takes the seat lock with
    SKIP LOCKED, re-reads the booking under the lock, and only acts if it's still pending and overdue. A
    test races 20 buyers against 5 sweepers: exactly one active booking, and the old hold is expired.
+
+---
+
+## Phase 5: Idempotent payment flow (Razorpay)
+
+### What exists
+- `apps/payments`: `Payment` (one Razorpay order per booking, OneToOne, amounts in paise),
+  `WebhookEvent` (unique Razorpay event id), a hand-written Razorpay client (`gateway.py`), and
+  `FakeGateway` for working without an account.
+- `POST /payments/` (create or return the order), `POST /payments/verify/` (Checkout callback),
+  the webhook endpoint, and a DEBUG-only checkout page.
+- `record_capture()` is the single path for "money arrived". It locks seat -> booking -> payment,
+  then confirms the booking or owes a refund. `issue_refund()` runs in a Celery task after commit.
+- `apps/core/idempotency.py`: `@idempotent(scope)` decorator and the `IdempotencyKey` model,
+  used on `POST /bookings/` and `POST /payments/`; a daily beat task purges keys after 24 hours.
+- `manage.py simulate_payment`: sends a correctly signed webhook to the running server.
+
+### Concepts
+- **Idempotent**: doing it twice has the same effect as once. GET, PUT and DELETE should be;
+  POST usually isn't, so it needs help.
+- **Three layers of idempotency here**: (1) the Idempotency-Key header replays an earlier
+  response; (2) webhook event ids are deduplicated by a unique constraint; (3) the state machine
+  makes repeating an action a no-op. Each one covers what the others miss: different event ids
+  for the same payment (order.paid after payment.captured) are only caught by (3).
+- **HMAC signature**: a hash keyed with a shared secret. It proves who sent the message and that
+  not one byte changed. Webhooks sign the *raw body*, so read `request.body` before parsing.
+- **Constant-time compare** (`hmac.compare_digest`): `==` stops at the first differing character,
+  and that timing leak lets an attacker work out a valid signature byte by byte.
+- **Fail closed**: no webhook secret configured means every webhook is rejected.
+- **At-least-once delivery**: webhook providers retry until they get a 2xx, so duplicates are
+  normal, not an error. Return 2xx for duplicates and unknown events, or retries never stop.
+- **Out-of-order delivery**: a failure event can arrive after a success. A state machine that only
+  moves forward makes that harmless.
+- **Exactly-once processing** = at-least-once delivery + a dedupe record written in the same
+  transaction as the effect. A failed run rolls back its dedupe row, so the retry works.
+- **Two confirmation paths** (browser verify + server webhook): the browser is fast but can
+  vanish (closed tab); the webhook is reliable but delayed. Use both, funnelled into one locked
+  function.
+- **`transaction.on_commit`**: run code (queue a task) only after the transaction commits. Queue it
+  earlier and the worker may run before the row is visible, or for a change that then rolls back.
+- **Money in integer minor units**: paise, not rupees as floats. Razorpay's API uses paise.
+- **The dual-write problem, again**: Razorpay and Postgres share no transaction. Make each step
+  safe to repeat, and keep a record of what's owed (REFUND_PENDING) until it's done.
+
+### Decisions and tradeoffs
+- Order creation calls Razorpay inside the booking-row lock (3s connect / 5s read timeout). The
+  lock makes a second click wait and find the order. Alternative: a "creating" row committed
+  first, with stuck-row recovery. More moving parts for a rare case.
+- Refund calls also hold the payment lock, so two task runs can't refund twice.
+- Late payment policy: booking still pending -> confirm, even if overdue (nobody claimed the
+  seat). Expired and the seat is free -> give it to the payer. Expired and taken, cancelled by the
+  user, event cancelled or started, or a wrong amount -> refund.
+- The verify endpoint takes the amount from our own order row, never from the browser.
+- Idempotency stores 4xx responses (a 409 is a real answer) but not 5xx (let the client retry).
+- An unreadable but correctly signed webhook returns 500, so Razorpay keeps it until the code is fixed.
+- A hand-written Razorpay client rather than the SDK: two endpoints, fully explainable, and HTTP-level
+  tests with `responses`.
+
+### Shortcuts (and the real-world version)
+- Refund task has no automatic retry yet: a failure leaves the payment REFUND_PENDING. Phase 6
+  adds retries with backoff, plus a sweep that finds stuck REFUND_PENDING payments.
+- A second, different payment captured on an already-paid order is only logged at CRITICAL.
+  Real: a refund ledger that refunds any extra payment automatically.
+- Paid bookings can't be cancelled or refunded by users yet, and cancelling an event doesn't
+  refund its paid bookings.
+- No reconciliation job: real systems periodically compare their payments with the provider's
+  records (Razorpay's payments API) to catch webhooks that never arrived at all.
+- Free events (price below 1 rupee) can't be paid, and there's no flow to confirm them without payment.
+- The request id doesn't carry into Celery tasks, so worker logs show "-". Phase 6.
+- Idempotency keys are per user, so they only protect authenticated endpoints.
+
+### Interview Q&A
+1. **How do you make an API idempotent?** The client sends an Idempotency-Key. The server inserts it
+   under a unique constraint before doing the work, then stores the response. A retry finds the key
+   and gets the stored response; a concurrent duplicate gets 409 "in progress"; the same key with a
+   different body gets 422. Underneath, database constraints (one active booking per seat, one
+   payment per booking) make even a crash-and-retry harmless.
+2. **How do you handle duplicate webhooks?** Store the provider's event id under a unique constraint
+   in the same transaction as the effect. A duplicate hits the constraint and gets a 200 with
+   "duplicate". Ten simultaneous deliveries in my test: 1 confirmed, 9 duplicates. And because
+   payment.captured and order.paid have different ids for one payment, the state machine also
+   treats a second capture as a no-op.
+3. **How do you trust a webhook?** HMAC-SHA256 of the raw body with a shared secret, compared in
+   constant time. Without a configured secret everything is rejected. A tampered or unsigned body
+   gets 400 and nothing is stored.
+4. **The user pays after the hold expired. What happens?** Locks first: seat, booking, payment. If the
+   booking is still pending, nobody claimed the seat, so confirm. If it expired and the seat is free,
+   give it to the payer. If someone else has it, or the user cancelled, or the event was cancelled,
+   mark REFUND_PENDING and queue the refund with on_commit. Money is never silently kept.
+5. **Why both a verify endpoint and a webhook?** The browser callback is immediate but unreliable
+   (closed tab, flaky network). The webhook is reliable but can lag. Both go through one function that
+   locks and checks state, so whichever comes second is a no-op. Tested by racing them.
