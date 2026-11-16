@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 
 from apps.bookings.models import Booking
 from apps.core.idempotency import idempotent
+from apps.core.throttling import PaymentRateThrottle
 from apps.payments import gateway, services
 from apps.payments.models import Payment
 from apps.payments.serializers import (
@@ -29,6 +30,8 @@ class PaymentCreateView(APIView):
     POST /payments/ {"booking": id}
     201 with a new Razorpay order, or 200 with the existing one. Never a second order.
     """
+
+    throttle_classes = [PaymentRateThrottle]
 
     @idempotent("payments.create")
     def post(self, request):
@@ -57,6 +60,8 @@ class CheckoutVerifyView(APIView):
     The signature proves Razorpay paired this payment id with our order, so the browser
     can't fake a success. The amount comes from our own order row, not from the browser.
     """
+
+    throttle_classes = [PaymentRateThrottle]
 
     def post(self, request):
         data = CheckoutResultSerializer(data=request.data)

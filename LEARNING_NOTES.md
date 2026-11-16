@@ -518,3 +518,110 @@ Condensed revision notes, one section per phase.
 5. **Why both a verify endpoint and a webhook?** The browser callback is immediate but unreliable
    (closed tab, flaky network). The webhook is reliable but can lag. Both go through one function that
    locks and checks state, so whichever comes second is a no-op. Tested by racing them.
+
+---
+
+## Phase 6: Async work and reliability
+
+### What exists
+- `apps/notifications`: `Ticket` (PDF file, `pdf_generated_at`, `emailed_at`), a reportlab PDF with
+  a QR of a signed booking reference, and tasks `generate_ticket_pdf` -> `send_booking_confirmation`
+  as a chain queued with `on_commit` from `record_capture`. `GET /bookings/<id>/ticket/` downloads it.
+- Retry policy: exponential backoff, full jitter, max 8 retries, waits capped at 300s. Refunds tell
+  temporary errors (network, 5xx, 429) from permanent ones (other 4xx -> new `refund_failed` status).
+- Crash safety: `CELERY_TASK_ACKS_LATE`, `CELERY_TASK_REJECT_ON_WORKER_LOST`, prefetch 1, a broker
+  visibility timeout, soft and hard time limits. Every task is idempotent.
+- Sweeps: `retry_stuck_refunds` and `send_missing_confirmations` every 15 min; `flush_expired_tokens`
+  daily.
+- `apps/core/throttling.py`: Redis sliding-window throttle (one Lua script), fails open. Limits on
+  login/signup (per IP), bookings and payments (per user).
+- Ticket cap: 6 per user per event, with `pg_advisory_xact_lock(1001, user_id)` around count+insert.
+- Request ids flow from web requests into task logs (`apps/core/celery_context.py`).
+
+### Concepts
+- **Why a task queue**: slow or unreliable work (PDFs, SMTP, third-party APIs) shouldn't make the
+  user wait or fail their request. The web request records the decision; workers do the work.
+- **acks_late**: by default Celery acknowledges a message when a worker *takes* it, so a crash
+  loses it. With acks_late it's acknowledged when the task *finishes*, so a crash means redelivery.
+  That's at-least-once execution, which is why tasks must be idempotent.
+- **reject_on_worker_lost**: if the child process running a task is killed (out of memory), requeue
+  it instead of marking it failed.
+- **Prefetch multiplier**: how many messages a worker reserves ahead. 1 means a crash strands one task.
+- **Visibility timeout** (Redis broker): an unacknowledged message is given to another worker after
+  this long. It must exceed the longest task and the longest retry countdown, or a still-running
+  task gets duplicated.
+- **Idempotent task**: check "already done?" under a lock, do the work, record it, all in one
+  transaction where possible. Applied to PDFs (exactly once in effect), emails (at least once),
+  refunds (lock held across the API call).
+- **Exponential backoff with jitter**: wait 1, 2, 4, 8... seconds, each randomised. Backoff gives a
+  struggling service room to recover; jitter stops all failed tasks retrying at the same instant.
+- **Retry only what can succeed later**: network errors, timeouts, 5xx, 429. A 400 fails the same
+  way forever; retrying it just delays the alert.
+- **Exceptions must pickle**: Celery serializes the exception when scheduling a retry. Python rebuilds
+  an exception from `self.args`, so every constructor argument must be in `args`.
+- **Poison message**: a task that always fails. Retry limits plus "permanent error -> stop and
+  flag" keep it from cycling forever.
+- **Safety-net sweep (reconciliation)**: periodically find work that should have happened and
+  didn't (lost task, broker down at commit, retries exhausted). The cheap cousin of a transactional
+  outbox, which writes the task into the database in the same transaction and has a relay publish it.
+- **At-least-once vs exactly-once to external systems**: you can't atomically "send an email" and
+  "record that it was sent". Choose the safe duplicate (two emails) over the unsafe gap (none).
+  Some providers take an idempotency key to dedupe on their side.
+- **Rate limiting algorithms**: fixed window (simple, 2x burst at boundaries), sliding window log
+  (exact, memory O(limit)), sliding window counter (approximate, O(1)), token bucket (allows
+  controlled bursts). Ours: sliding log in a Lua script with Redis's own clock.
+- **Read-modify-write race in DRF's throttle**: 50 simultaneous requests, limit 10: DRF allowed 50.
+- **Fail open vs fail closed**: a limiter protects capacity, so if it's down allow traffic
+  (availability). A security check (webhook signature) fails closed.
+- **Advisory locks**: locks on an arbitrary number, not a row. `pg_advisory_xact_lock` is released at
+  transaction end. Good for "serialize per user" when no single row represents the thing.
+
+### Decisions and tradeoffs
+- Chain of two tasks (PDF, then email) so each retries separately; the email task also ensures
+  the PDF exists, in case the chain was broken.
+- Email task holds the ticket row lock during SMTP (bounded by EMAIL_TIMEOUT=10s) so two
+  deliveries of the task can't both send.
+- Sliding window log over a token bucket: exact limits are easy to explain and test; the extra
+  memory is a few dozen entries per user.
+- Rejected requests aren't recorded, so retrying while blocked doesn't extend the block.
+- Limit login per IP, not per account: per-account lockout lets anyone lock out a victim by typing
+  wrong passwords. Real systems combine both, plus CAPTCHA after failures.
+- Ticket cap counts live holds and paid tickets; lapsed holds and cancellations don't.
+- Advisory lock taken before the seat lock: booking lock order is user -> seat -> booking.
+
+### Shortcuts (and the real-world version)
+- Sweeps instead of a transactional outbox. A task lost between commit and publish is found
+  within 15 minutes, not immediately.
+- Ticket PDFs on local disk. Real: object storage (S3) so every container sees them, and
+  presigned download URLs instead of streaming through Django.
+- No email provider idempotency, so a crash at the wrong moment can send a duplicate email.
+- Rate limits trust REMOTE_ADDR; behind Nginx (Phase 8) the client IP must come from
+  X-Forwarded-For with a trusted proxy count, or every user shares the proxy's limit.
+- Per-IP limits treat a whole office or mobile carrier NAT as one client.
+- No dead-letter queue or alerting: permanently failed tasks are only visible in logs and in
+  `refund_failed`. Real: Sentry or similar, plus a dashboard of failed tasks.
+- Docker buildx 0.38 on Windows needs `BUILDX_BAKE_ENTITLEMENTS_FS=0` to build (tooling, not code).
+
+### Interview Q&A
+1. **What happens if the Celery worker crashes mid-task?** With acks_late the message is only
+   acknowledged after the task finishes, so it's still in the broker. Redis gives it to another
+   worker after the visibility timeout. Verified live: SIGKILL during an email task left 1 unacked
+   message, and a new worker sent the email. Because tasks can run twice, each one checks
+   "already done?" under a row lock.
+2. **How do you retry safely?** Only errors that can go away (network, 5xx, 429), with exponential
+   backoff and jitter, and a cap. Permanent errors stop immediately and are flagged
+   (`refund_failed`). After the retries run out, a periodic sweep re-queues anything still pending,
+   so a long outage delays work but doesn't lose it.
+3. **Can you guarantee an email is sent exactly once?** No, and I say so in the code. Sending is
+   external, so there's always a moment between "SMTP accepted it" and "we recorded it". I choose
+   at-least-once: a test simulates the crash and shows the email sent twice, never zero times.
+   Exactly-once needs the provider to dedupe, for example on an idempotency key.
+4. **How does your rate limiting work, and why not DRF's?** A sorted set per user and scope in
+   Redis. One Lua script drops old entries, counts, and adds the new one, atomically, using Redis's
+   clock. DRF reads, decides in Python and writes back, so concurrent requests all pass: 50
+   simultaneous requests at a limit of 10, DRF let all 50 through and mine let 10. Mine fails open
+   if Redis is down, because the hard guarantees live in Postgres.
+5. **How do you stop one user from holding a whole event?** Max 6 live holds plus paid tickets per
+   event. Count-then-insert is a race, since parallel requests all count 5. A transaction-scoped
+   advisory lock on the user serializes only that user's bookings. Test: 20 parallel requests from one
+   user with a limit of 3 gave exactly 3 bookings and 17 refusals, for both locking strategies.

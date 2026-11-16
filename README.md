@@ -19,6 +19,11 @@ docker compose exec web python manage.py createsuperuser   # gets role=admin
 Roles: `user` books tickets, `organizer` manages events, `admin` manages the platform.
 Send the access token as `Authorization: Bearer <token>`.
 
+**Docker on Windows:** if a build fails with `additional privileges requested: pass
+"--allow=fs.read=docker\\django\\Dockerfile"`, that's a buildx 0.38 issue with Windows paths,
+not this project. Set `BUILDX_BAKE_ENTITLEMENTS_FS=0` in your environment before building
+(`$env:BUILDX_BAKE_ENTITLEMENTS_FS="0"` in PowerShell, `export BUILDX_BAKE_ENTITLEMENTS_FS=0` in Git Bash).
+
 ## Endpoints so far
 
 | Method | Path             | Purpose                                         |
@@ -41,6 +46,7 @@ Send the access token as `Authorization: Bearer <token>`.
 | POST   | `/api/v1/bookings/`           | `{"seat": id}` -> 201 and a 10-minute hold, 409 if taken, 400 if event not bookable |
 | GET    | `/api/v1/bookings/`           | Your bookings (admin: all)          |
 | POST   | `/api/v1/bookings/<id>/cancel/` | Cancel a pending booking, freeing the seat (idempotent) |
+| GET    | `/api/v1/bookings/<id>/ticket/` | The PDF ticket of a paid booking (404 until generated) |
 | POST   | `/api/v1/payments/`           | `{"booking": id}` -> Razorpay order for Checkout (201 new, 200 existing) |
 | GET    | `/api/v1/payments/<id>/`      | Your payment's status               |
 | POST   | `/api/v1/payments/verify/`    | Checkout's signed result -> confirms the booking |
@@ -144,6 +150,28 @@ webhooks, expose port 8000 (for example `ngrok http 8000`), add
 secret, and subscribe to `payment.captured`, `order.paid`, `payment.failed` and `refund.processed`.
 Automatic capture must be on (the test-mode default), since bookings are confirmed on capture.
 
+## Background work and reliability
+
+| Task | Runs | On failure |
+|------|------|------------|
+| `generate_ticket_pdf`, then `send_booking_confirmation` | After a payment is confirmed (`on_commit`, as a chain) | Retried with exponential backoff and jitter (up to 8 times, waits capped at 5 min); then `send_missing_confirmations` picks it up |
+| `refund_payment` | When money must go back | Temporary Razorpay errors (network, 5xx, 429) retried with backoff; permanent ones (other 4xx) set `refund_failed` and log CRITICAL; `retry_stuck_refunds` re-queues anything left pending |
+| `release_expired_holds` | Every minute | Next run picks up where it left off |
+| `send_missing_confirmations`, `retry_stuck_refunds` | Every 15 minutes | Safety nets for lost or exhausted tasks |
+| `purge_idempotency_keys`, `flush_expired_tokens` | Daily | Housekeeping |
+
+A worker killed mid-task loses nothing: `acks_late` + `reject_on_worker_lost` + prefetch 1 mean
+the message is acknowledged only after the task finishes, so it's delivered again, and every
+task is safe to repeat. Emails are at-least-once: a crash between sending and recording can
+send one twice, never zero times. The web request id is carried into task logs.
+
+**Limits.** `POST /bookings/`: 10/minute per user. Payments: 20/minute per user. Login and
+signup: 10/minute per IP. Each is an atomic sliding window in Redis (a 429 comes with
+`Retry-After`), and it fails open if Redis is down. Independently, at most 6 tickets (live holds
+plus paid) per user per event, enforced in Postgres with an advisory lock. Under 50
+simultaneous requests with a limit of 10, this limiter allowed exactly 10; DRF's built-in
+throttle allowed 50.
+
 ## Progress
 
 - [x] Phase 0: Project foundation
@@ -152,6 +180,6 @@ Automatic capture must be on (the test-mode default), since bookings are confirm
 - [x] Phase 3: Concurrency-safe booking
 - [x] Phase 4: Seat hold with expiry
 - [x] Phase 5: Idempotent payment flow (Razorpay)
-- [ ] Phase 6: Async work and reliability
+- [x] Phase 6: Async work and reliability
 - [ ] Phase 7: Performance
 - [ ] Phase 8: Production readiness

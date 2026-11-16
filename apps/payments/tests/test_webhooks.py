@@ -20,6 +20,7 @@ from apps.payments import gateway
 from apps.payments.models import Payment, WebhookEvent
 from apps.payments.services import issue_refund
 from apps.payments.simulation import payment_event, refund_event, signed_request
+from apps.payments.tasks import REFUND_MAX_RETRIES
 
 URL = reverse("payments:razorpay-webhook")
 
@@ -344,8 +345,11 @@ def test_refund_failure_leaves_the_refund_owed(
     # mustn't resend it), and its rollback leaves the debt recorded for another attempt.
     assert response.status_code == 200
     payment.refresh_from_db()
-    assert payment.status == "refund_pending"  # nothing lost; Phase 6 adds automatic retries
-    assert len([c for c in razorpay.calls if c.request.url.endswith("/refund")]) == 1
+    assert payment.status == "refund_pending"  # still owed: retry_stuck_refunds will find it
+    # A 503 is temporary, so the task retried. Eager mode runs retries immediately instead
+    # of after the backoff delay: the first attempt plus every retry happened here.
+    refund_calls = [c for c in razorpay.calls if c.request.url.endswith("/refund")]
+    assert len(refund_calls) == 1 + REFUND_MAX_RETRIES
 
 
 @pytest.mark.django_db

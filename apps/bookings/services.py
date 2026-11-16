@@ -39,8 +39,8 @@ live is decided by that column alone, at the moment someone asks:
 import logging
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db import IntegrityError, connection, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
@@ -50,6 +50,7 @@ from apps.bookings.exceptions import (
     EventNotBookable,
     SeatContended,
     SeatUnavailable,
+    TicketLimitReached,
 )
 from apps.bookings.models import Booking
 from apps.events.models import Event, Seat
@@ -58,6 +59,8 @@ logger = logging.getLogger(__name__)
 
 PESSIMISTIC = "pessimistic"
 OPTIMISTIC = "optimistic"
+
+TICKET_LIMIT_LOCK = 1001  # advisory lock namespace, see _enforce_ticket_limit
 
 
 def book_seat(*, user, seat_id: int) -> Booking:
@@ -96,6 +99,8 @@ def _book_with_configured_strategy(*, user, seat_id: int) -> Booking:
 
 @transaction.atomic
 def book_seat_pessimistic(*, user, seat_id: int) -> Booking:
+    # Per-user lock before the seat lock: see _enforce_ticket_limit for the order.
+    _enforce_ticket_limit(user=user, event_id=_event_id_of(seat_id))
     try:
         seat = (
             Seat.objects.select_related("event")
@@ -126,6 +131,7 @@ def book_seat_optimistic(*, user, seat_id: int) -> Booking:
         stale_hold = _find_stale_hold_or_raise(seat)  # someone has it? fail fast with 409
 
         with transaction.atomic():
+            _enforce_ticket_limit(user=user, event_id=seat.event_id)
             # The compare-and-swap. Postgres evaluates the WHERE against the latest
             # committed row (waiting briefly if another UPDATE on this row is in flight),
             # so only one of several concurrent writers can match version=<old>.
@@ -153,6 +159,38 @@ def _read_seat(seat_id: int) -> Seat:
 
 
 # --- Shared -----------------------------------------------------------------------------
+
+
+def _event_id_of(seat_id: int) -> int:
+    event_id = Seat.objects.filter(pk=seat_id).values_list("event_id", flat=True).first()
+    if event_id is None:
+        raise NotFound("Seat not found.")
+    return event_id
+
+
+def _enforce_ticket_limit(*, user, event_id: int) -> None:
+    """
+    At most BOOKING_MAX_TICKETS_PER_EVENT live holds plus paid tickets per user per event,
+    so one account can't hold every seat for 10 minutes at a time.
+
+    Count-then-insert is the check-then-act race from Phase 3 again: parallel requests from
+    one user would all count 5 and all insert. A transaction-scoped advisory lock on the
+    user makes their bookings take turns; other users are unaffected. Postgres releases it
+    at COMMIT or ROLLBACK, like a row lock.
+
+    Lock order for booking is therefore: user (advisory) -> seat -> booking. Nothing that
+    holds a seat lock ever waits for this one, so the order can't form a cycle.
+    """
+    with connection.cursor() as cursor:
+        # Two-key form: the first number is a namespace, so other advisory locks in the
+        # app can't collide with "user 42".
+        cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [TICKET_LIMIT_LOCK, user.pk])
+    tickets = Booking.objects.filter(user=user, seat__event_id=event_id).filter(
+        Q(status=Booking.Status.CONFIRMED)
+        | Q(status=Booking.Status.PENDING, hold_expires_at__gt=timezone.now())
+    )
+    if tickets.count() >= settings.BOOKING_MAX_TICKETS_PER_EVENT:
+        raise TicketLimitReached()
 
 
 def _ensure_event_open(event: Event) -> None:

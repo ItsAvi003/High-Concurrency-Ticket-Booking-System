@@ -1,7 +1,7 @@
 import re
 
 from .base import *  # noqa: F403
-from .base import CACHES, REDIS_URL, build_logging_config, env
+from .base import CACHES, RATE_LIMITS, REDIS_URL, build_logging_config, env
 
 DEBUG = False
 
@@ -24,3 +24,6 @@ RAZORPAY_KEY_SECRET = "unittest-key-secret"
 RAZORPAY_WEBHOOK_SECRET = "unittest-webhook-secret"
 
 LOGGING = build_logging_config(level="WARNING", json_logs=False)
+
+# High enough that ordinary tests never hit them; test_throttling.py sets real ones.
+RATE_LIMITS = {scope: "100000/minute" for scope in RATE_LIMITS}

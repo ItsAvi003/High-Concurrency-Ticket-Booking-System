@@ -24,15 +24,14 @@ import logging
 import math
 import time
 import uuid
-from functools import lru_cache
 from typing import NamedTuple
 
 import redis
 from django.conf import settings
 
-logger = logging.getLogger(__name__)
+from apps.core.redis import client as _client
 
-SOCKET_TIMEOUT_SECONDS = 0.25
+logger = logging.getLogger(__name__)
 
 # Lua scripts run atomically inside Redis. Doing these as GET then DEL/SET from Python
 # would leave a gap: our claim could expire, someone else could claim the seat, and we
@@ -60,17 +59,6 @@ _skip_redis_until = 0.0
 class Claim(NamedTuple):
     taken: bool  # True: someone else has the key, so reject right away
     token: str | None  # our key's value; None when Redis was unavailable
-
-
-@lru_cache
-def _client(url: str) -> redis.Redis:
-    # One client (and connection pool) per process, shared by all threads.
-    return redis.Redis.from_url(
-        url,
-        socket_connect_timeout=SOCKET_TIMEOUT_SECONDS,
-        socket_timeout=SOCKET_TIMEOUT_SECONDS,
-        decode_responses=True,
-    )
 
 
 def _with_redis(operation):

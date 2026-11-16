@@ -1,5 +1,7 @@
+from django.http import FileResponse
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 
 from apps.accounts.models import User
@@ -8,6 +10,8 @@ from apps.bookings import services
 from apps.bookings.models import Booking
 from apps.bookings.serializers import BookingCreateSerializer, BookingSerializer
 from apps.core.idempotency import idempotent
+from apps.core.throttling import BookingRateThrottle
+from apps.notifications.models import Ticket
 
 
 class BookingViewSet(
@@ -18,10 +22,12 @@ class BookingViewSet(
 ):
     """
     POST /bookings/              {"seat": <id>} -> 201 pending booking, holding the seat
-                                 | 409 seat taken | 400 not bookable
+                                 | 409 seat taken or ticket limit | 400 not bookable
+                                 | 429 too many attempts
     GET  /bookings/              your bookings (admins: everyone's)
     GET  /bookings/<id>/
     POST /bookings/<id>/cancel/  free the seat (pending bookings only, for now)
+    GET  /bookings/<id>/ticket/  the PDF ticket, once the booking is paid and it's generated
 
     No update/delete endpoints: a booking changes only through these actions.
     """
@@ -37,6 +43,12 @@ class BookingViewSet(
             queryset = queryset.filter(user=self.request.user)
         return queryset
 
+    def get_throttles(self):
+        # Only taking seats is limited; reading your own bookings isn't.
+        if self.action == "create":
+            return [BookingRateThrottle()]
+        return []
+
     @idempotent("bookings.create")
     def create(self, request, *args, **kwargs):
         payload = BookingCreateSerializer(data=request.data)
@@ -48,3 +60,16 @@ class BookingViewSet(
     def cancel(self, request, pk=None):
         booking = services.cancel_booking(booking=self.get_object())
         return Response(BookingSerializer(booking).data)
+
+    @action(detail=True, methods=["get"])
+    def ticket(self, request, pk=None):
+        booking = self.get_object()  # 404 for other users' bookings
+        ticket = Ticket.objects.filter(booking=booking).exclude(pdf="").first()
+        if ticket is None:
+            raise NotFound("The ticket isn't ready yet.")
+        return FileResponse(
+            ticket.pdf.open("rb"),
+            as_attachment=True,
+            filename=f"ticket-{booking.pk}.pdf",
+            content_type="application/pdf",
+        )

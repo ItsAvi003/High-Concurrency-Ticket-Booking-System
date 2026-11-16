@@ -1,9 +1,11 @@
 from rest_framework import generics
 from rest_framework.permissions import AllowAny
+from rest_framework_simplejwt.views import TokenObtainPairView
 
 from apps.accounts.models import User
 from apps.accounts.permissions import IsAdminRole
 from apps.accounts.serializers import RegisterSerializer, RoleUpdateSerializer, UserSerializer
+from apps.core.throttling import AuthRateThrottle
 
 
 class RegisterView(generics.CreateAPIView):
@@ -14,6 +16,13 @@ class RegisterView(generics.CreateAPIView):
     # Skip authentication entirely, so a stale or garbage Authorization header sent by
     # a client can't turn a signup into a 401.
     authentication_classes = []
+    throttle_classes = [AuthRateThrottle]
+
+
+class LoginView(TokenObtainPairView):
+    """POST /api/v1/auth/token/ - SimpleJWT's login, limited per IP against password guessing."""
+
+    throttle_classes = [AuthRateThrottle]
 
 
 class MeView(generics.RetrieveAPIView):

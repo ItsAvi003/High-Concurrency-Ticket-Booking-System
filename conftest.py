@@ -19,6 +19,12 @@ DEFAULT_TEST_PASSWORD = "Str0ng-Test-Pass!"
 
 
 @pytest.fixture(autouse=True)
+def media_in_tmp(settings, tmp_path):
+    """Files a test generates (ticket PDFs) go to a fresh temporary folder, never media/."""
+    settings.MEDIA_ROOT = tmp_path / "media"
+
+
+@pytest.fixture(autouse=True)
 def clean_redis(settings):
     """Each test starts with an empty test Redis database and no remembered outage."""
     holds.reset_circuit()

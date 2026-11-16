@@ -26,7 +26,23 @@ TIMEOUT_SECONDS = (3.05, 5)
 
 
 class PaymentGatewayError(Exception):
-    """Razorpay was unreachable, too slow, or refused the request."""
+    """
+    Razorpay was unreachable, too slow, or refused the request.
+
+    retryable: whether trying again later could succeed. Network errors, timeouts, 5xx and
+    429 (rate limited) are temporary. Other 4xx mean the request itself is wrong (already
+    refunded, bad payment id), so repeating it would fail the same way forever.
+    """
+
+    def __init__(self, message: str, retryable: bool = False):
+        # Both values go into args: Celery pickles exceptions when it schedules a retry,
+        # and unpickling rebuilds an exception as cls(*args). A value kept only as an
+        # attribute, or a keyword-only parameter, makes that rebuild fail.
+        super().__init__(message, retryable)
+        self.retryable = retryable
+
+    def __str__(self):
+        return self.args[0]
 
 
 def _hmac_hex(secret: str, message: bytes) -> str:
@@ -74,9 +90,12 @@ class RazorpayGateway:
         try:
             response = self._session.post(API_BASE + path, json=payload, timeout=TIMEOUT_SECONDS)
         except requests.RequestException as exc:
-            raise PaymentGatewayError(f"razorpay unreachable: {exc}") from exc
+            raise PaymentGatewayError(f"razorpay unreachable: {exc}", retryable=True) from exc
         if response.status_code >= 400:
-            raise PaymentGatewayError(f"razorpay {response.status_code}: {response.text[:300]}")
+            raise PaymentGatewayError(
+                f"razorpay {response.status_code}: {response.text[:300]}",
+                retryable=response.status_code >= 500 or response.status_code == 429,
+            )
         return response.json()
 
 

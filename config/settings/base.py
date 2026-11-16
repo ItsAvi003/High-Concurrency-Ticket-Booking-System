@@ -41,6 +41,7 @@ INSTALLED_APPS = [
     "apps.events",
     "apps.bookings",
     "apps.payments",
+    "apps.notifications",
 ]
 
 MIDDLEWARE = [
@@ -136,6 +137,16 @@ BOOKING_HOLD_SECONDS = env.int("BOOKING_HOLD_SECONDS", default=600)
 BOOKING_CLAIM_SECONDS = 10
 # After a Redis failure, skip Redis for this long instead of paying its timeout per request.
 BOOKING_REDIS_COOLDOWN_SECONDS = 10
+# Live holds plus paid tickets, per user per event.
+BOOKING_MAX_TICKETS_PER_EVENT = env.int("BOOKING_MAX_TICKETS_PER_EVENT", default=6)
+
+# --- Rate limits (apps/core/throttling.py) ------------------------------------------
+# Per user when logged in, per IP otherwise. Sliding window, enforced in Redis.
+RATE_LIMITS = {
+    "auth": env.str("RATE_LIMIT_AUTH", default="10/minute"),  # login + signup, per IP
+    "bookings": env.str("RATE_LIMIT_BOOKINGS", default="10/minute"),  # POST /bookings/
+    "payments": env.str("RATE_LIMIT_PAYMENTS", default="20/minute"),  # create + verify
+}
 
 # --- Celery -----------------------------------------------------------------------
 # Separate Redis database from the hold keys, so flushing one never touches the other.
@@ -145,6 +156,26 @@ CELERY_TIMEZONE = "UTC"
 # Keep our logging config instead of letting the worker replace the root logger.
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+
+# Surviving a worker crash in the middle of a task:
+# - acks_late: the message is acknowledged after the task finishes, not when it starts, so
+#   a worker that dies mid-task hasn't acknowledged it and it is delivered again.
+# - reject_on_worker_lost: if the process running a task is killed, put the task back
+#   instead of marking it failed.
+# - prefetch 1: a worker reserves one task at a time, so a crash strands at most one.
+# The price: a task can run twice, so every task here must be safe to repeat.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+# With Redis as broker, a task taken by a worker that then vanished is handed out again
+# after this many seconds. It must be longer than the longest task and the longest retry
+# delay (5 minutes), or slow tasks get delivered twice while still running.
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    "visibility_timeout": env.int("CELERY_VISIBILITY_TIMEOUT", default=3600),
+}
+# A hung task (a stuck SMTP connection, say) is interrupted rather than blocking a worker.
+CELERY_TASK_SOFT_TIME_LIMIT = 60  # raises SoftTimeLimitExceeded inside the task
+CELERY_TASK_TIME_LIMIT = 90  # then the worker process is killed
 CELERY_BEAT_SCHEDULE = {
     "release-expired-holds": {
         "task": "apps.bookings.tasks.release_expired_holds",
@@ -155,6 +186,20 @@ CELERY_BEAT_SCHEDULE = {
     "purge-idempotency-keys": {
         "task": "apps.core.tasks.purge_idempotency_keys",
         "schedule": 24 * 60 * 60.0,
+    },
+    "flush-expired-tokens": {
+        "task": "apps.accounts.tasks.flush_expired_tokens",
+        "schedule": 24 * 60 * 60.0,
+    },
+    "retry-stuck-refunds": {
+        "task": "apps.payments.tasks.retry_stuck_refunds",
+        "schedule": 15 * 60.0,
+        "options": {"expires": 15 * 60},
+    },
+    "send-missing-confirmations": {
+        "task": "apps.notifications.tasks.send_missing_confirmations",
+        "schedule": 15 * 60.0,
+        "options": {"expires": 15 * 60},
     },
 }
 
@@ -197,6 +242,21 @@ USE_TZ = True
 # --- Static files -------------------------------------------------------------
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# Uploaded and generated files (ticket PDFs). Local disk here; S3 or similar in production,
+# so every web and worker container sees the same files.
+MEDIA_URL = "media/"
+MEDIA_ROOT = env.path("MEDIA_ROOT", default=BASE_DIR / "media")
+
+# --- Email ------------------------------------------------------------------------
+EMAIL_BACKEND = env.str("EMAIL_BACKEND", default="django.core.mail.backends.smtp.EmailBackend")
+EMAIL_HOST = env.str("EMAIL_HOST", default="localhost")
+EMAIL_PORT = env.int("EMAIL_PORT", default=587)
+EMAIL_HOST_USER = env.str("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = env.str("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=True)
+EMAIL_TIMEOUT = 10  # seconds; without it a dead mail server hangs the task forever
+DEFAULT_FROM_EMAIL = env.str("DEFAULT_FROM_EMAIL", default="tickets@booking.local")
 
 # --- Logging ------------------------------------------------------------------
 LOG_LEVEL = env("LOG_LEVEL", default="INFO")

@@ -22,6 +22,11 @@ class EventNotBookable(APIException):
     default_code = "event_not_bookable"
 
 
+class TicketLimitReached(Conflict):
+    default_detail = "You already have the maximum number of tickets for this event."
+    default_code = "ticket_limit_reached"
+
+
 class BookingNotCancellable(Conflict):
     default_detail = "This booking can no longer be cancelled."
     default_code = "booking_not_cancellable"

@@ -12,6 +12,7 @@ Lock order everywhere: seat -> booking -> payment. It matches the booking servic
 """
 
 import logging
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
@@ -21,6 +22,7 @@ from django.utils import timezone
 
 from apps.bookings.models import Booking
 from apps.events.models import Event, Seat
+from apps.notifications.services import queue_confirmation
 from apps.payments.exceptions import (
     AmountBelowMinimum,
     BookingNotPayable,
@@ -143,6 +145,8 @@ def record_capture(
         payment.captured_at = timezone.now()
         payment.failure_reason = ""  # an earlier failed attempt is no longer the story
         payment.save()
+        # Ticket PDF and email, queued only once the confirmation is really saved.
+        transaction.on_commit(lambda: queue_confirmation(booking.pk))
     return payment, "confirmed"
 
 
@@ -214,12 +218,35 @@ def issue_refund(payment_pk: int) -> Payment:
     return payment
 
 
+def mark_refund_failed(payment_pk: int, reason: str) -> Payment:
+    """Razorpay refused the refund permanently. Park it where a person will see it."""
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_pk)
+        if payment.status != Payment.Status.REFUND_PENDING:
+            return payment
+        payment.transition_to(Payment.Status.REFUND_FAILED)
+        payment.failure_reason = reason[:255]
+        payment.save()
+    logger.critical("refund failed permanently", extra={"payment_id": payment.pk, "reason": reason})
+    return payment
+
+
+def stuck_refund_ids(*, older_than: timedelta) -> list[int]:
+    """REFUND_PENDING payments untouched for a while: their task was lost or ran out of retries."""
+    cutoff = timezone.now() - older_than
+    return list(
+        Payment.objects.filter(status=Payment.Status.REFUND_PENDING, updated_at__lt=cutoff)
+        .order_by("updated_at")
+        .values_list("pk", flat=True)[:100]
+    )
+
+
 def record_refund_processed(*, payment_id: str, refund_id: str) -> str:
     with transaction.atomic():
         payment = Payment.objects.select_for_update().filter(provider_payment_id=payment_id).first()
         if payment is None:
             return "unknown_payment"
-        if payment.status != Payment.Status.REFUND_PENDING:
+        if payment.status not in (Payment.Status.REFUND_PENDING, Payment.Status.REFUND_FAILED):
             return "already_processed"
         payment.provider_refund_id = refund_id
         payment.transition_to(Payment.Status.REFUNDED)

@@ -7,6 +7,9 @@ Payment: one Razorpay order for one booking, and what happened to the money.
     CREATED, FAILED -> REFUND_PENDING  money arrived but the seat can't be given
                                        (hold lost, booking cancelled, wrong amount)
     REFUND_PENDING  -> REFUNDED        Razorpay accepted the refund
+    REFUND_PENDING  -> REFUND_FAILED   Razorpay rejected it for good: a person must act
+    REFUND_FAILED   -> REFUND_PENDING  that person retries it (or REFUNDED, if a webhook
+                                       reports a refund made from the dashboard)
 
 WebhookEvent: every webhook we accepted, keyed by Razorpay's event id. The unique key is
 what makes processing a webhook exactly-once.
@@ -30,16 +33,23 @@ class Payment(TimeStampedModel):
         CAPTURED = "captured", "Captured"  # money taken, booking confirmed
         REFUND_PENDING = "refund_pending", "Refund pending"  # money taken, must go back
         REFUNDED = "refunded", "Refunded"  # Razorpay accepted the refund
+        REFUND_FAILED = "refund_failed", "Refund failed"  # rejected for good: needs a person
 
     ALLOWED_TRANSITIONS = {
         Status.CREATED: {Status.CAPTURED, Status.FAILED, Status.REFUND_PENDING},
         Status.FAILED: {Status.CAPTURED, Status.FAILED, Status.REFUND_PENDING},
         Status.CAPTURED: set(),  # refunding a confirmed booking isn't supported yet
-        Status.REFUND_PENDING: {Status.REFUNDED},
+        Status.REFUND_PENDING: {Status.REFUNDED, Status.REFUND_FAILED},
+        Status.REFUND_FAILED: {Status.REFUND_PENDING, Status.REFUNDED},
         Status.REFUNDED: set(),
     }
     # Money has arrived. Anything that happens afterwards must not change the outcome.
-    MONEY_RECEIVED = (Status.CAPTURED, Status.REFUND_PENDING, Status.REFUNDED)
+    MONEY_RECEIVED = (
+        Status.CAPTURED,
+        Status.REFUND_PENDING,
+        Status.REFUND_FAILED,
+        Status.REFUNDED,
+    )
 
     # One order per booking: a double-click on "pay" can't create a second order to pay.
     booking = models.OneToOneField(Booking, on_delete=models.PROTECT, related_name="payment")

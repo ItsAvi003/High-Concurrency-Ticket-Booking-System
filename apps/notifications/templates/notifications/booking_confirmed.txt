@@ -1,0 +1,14 @@
+{% autoescape off %}Hi,
+
+Your booking is confirmed.
+
+  {{ booking.seat.event.title }}
+  {{ booking.seat.event.venue.name }}, {{ booking.seat.event.venue.city }}
+  {{ booking.seat.event.starts_at|date:"l j F Y, H:i e" }}
+  Seat {{ booking.seat.row_label }}{{ booking.seat.number }}
+  Booking #{{ booking.pk }}, paid INR {{ booking.amount }}
+
+Your ticket is attached as a PDF. Show its QR code at the entrance.
+
+Enjoy the show!
+{% endautoescape %}
