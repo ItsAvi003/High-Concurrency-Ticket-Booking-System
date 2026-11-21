@@ -57,6 +57,17 @@ class Booking(TimeStampedModel):
             ),
             models.CheckConstraint(condition=Q(amount__gte=0), name="booking_amount_non_negative"),
         ]
+        indexes = [
+            # The hold sweeper, every minute: WHERE status = 'pending' AND
+            # hold_expires_at <= now() ORDER BY hold_expires_at. Partial: only pending
+            # bookings are in it, a small slice of a table that keeps growing with paid,
+            # cancelled and expired ones.
+            models.Index(
+                fields=["hold_expires_at"],
+                condition=Q(status="pending"),
+                name="booking_pending_expiry_idx",
+            ),
+        ]
 
     def __str__(self):
         return f"Booking {self.pk} ({self.status})"

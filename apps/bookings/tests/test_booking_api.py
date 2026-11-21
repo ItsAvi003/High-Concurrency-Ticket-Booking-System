@@ -144,11 +144,12 @@ def test_booking_list_has_no_n_plus_one(
     for seat in make_event().seats.all()[:6]:
         _book(client, seat)
 
-    # 1 user lookup (JWT auth) + 1 COUNT for pagination + 1 page query with JOINs.
-    with django_assert_num_queries(3):
+    # 1 user lookup (JWT auth) + 1 page query JOINing seat, event, payment and ticket.
+    # No COUNT(*): the list is keyset-paginated.
+    with django_assert_num_queries(2):
         response = client.get(LIST_URL)
 
-    assert response.json()["count"] == 6
+    assert len(response.json()["results"]) == 6
 
 
 def test_bookings_cannot_be_edited_or_deleted_directly(client_for, customer, seat):

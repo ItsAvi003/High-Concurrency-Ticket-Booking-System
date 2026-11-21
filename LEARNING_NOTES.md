@@ -625,3 +625,96 @@ Condensed revision notes, one section per phase.
    event. Count-then-insert is a race, since parallel requests all count 5. A transaction-scoped
    advisory lock on the user serializes only that user's bookings. Test: 20 parallel requests from one
    user with a limit of 3 gave exactly 3 bookings and 17 refusals, for both locking strategies.
+
+---
+
+## Phase 7: Performance
+
+### What exists
+- `seed_perf_data` (1M seats, 200k bookings in a `booking_perf` database, via `generate_series`) and
+  `perf_report` (EXPLAIN ANALYZE median timings, `--plans`, `--endpoints`). Results in
+  `docs/performance.md`.
+- Seat counts as correlated subqueries (`EventQuerySet.with_seat_counts`).
+- Partial indexes `event_public_listing_idx (starts_at, id) WHERE published` and
+  `booking_pending_expiry_idx (hold_expires_at) WHERE pending`, built with `AddIndexConcurrently`.
+- `apps/core/pagination.py`: `KeysetPagination` on the event list and bookings.
+- `apps/events/cache.py` + `signals.py`: versioned Redis cache for event list and detail.
+- New fields: bookings `payment_status`, `ticket_ready` (select_related on reverse one-to-ones);
+  venues `upcoming_events` (sliced Prefetch). `test_query_counts.py` guards every list endpoint.
+
+### Concepts
+- **EXPLAIN vs EXPLAIN ANALYZE**: EXPLAIN shows the plan and estimates; ANALYZE runs the query and
+  shows real times and row counts. Compare estimated rows with actual rows to catch bad statistics.
+  BUFFERS shows pages read: fewer pages is the real win.
+- **Plan nodes**: Seq Scan (read the whole table), Index Scan (walk the index, fetch rows), Bitmap
+  Heap Scan (collect matches from an index, then read their pages in order), Index Only Scan (the
+  index alone answers), Nested Loop / Hash Join, Sort, Limit, SubPlan (a subquery; `loops=N` is how
+  often it ran).
+- **Measure on realistic data**: on 12 seats everything is fast. Seed with generate_series, then
+  VACUUM ANALYZE so the planner has statistics.
+- **Query shape beats indexes**: GROUP BY before LIMIT aggregated 580,000 rows for 20 results.
+  Subqueries in the SELECT list run only for returned rows (`loops=20`). 1,268 ms to 16 ms, no index.
+- **N+1**: N rows, one lazy query each. `select_related` = SQL JOIN (FK, one-to-one, including reverse
+  one-to-one). `prefetch_related` = one extra query for all rows (reverse FK, many-to-many), joined in
+  Python. `Prefetch(queryset=..., to_attr=...)` filters and orders it; slicing it uses a window function
+  for "N per parent".
+- **DRF silently skips a read-only field whose attribute is missing**: remove a `to_attr` prefetch and
+  the field vanishes from the response without an error. Tests must assert fields are present.
+- **Composite index column order**: equality columns first, then the sort/range column. `(starts_at, id)`
+  matches `ORDER BY starts_at, id` and the keyset comparison.
+- **Partial index**: `WHERE status = 'pending'` keeps the index to the rows the query wants.
+- **Index cost**: every index slows writes and takes disk. Indexing a frequently updated column also
+  stops HOT updates (Postgres can update a row without touching indexes only if no indexed column changed).
+- **CREATE INDEX CONCURRENTLY**: builds without blocking writes; can't run in a transaction
+  (`atomic = False`); a failure leaves an INVALID index to drop and retry.
+- **OFFSET vs keyset**: OFFSET builds and discards every skipped row (including subqueries), and pages
+  shift when rows are inserted. Keyset: `WHERE (starts_at, id) > (cursor)`; constant cost per page,
+  stable, no COUNT, but no "jump to page N".
+- **Cache invalidation by versioning**: put a version in every key and change the version. No need to
+  find and delete keys; old entries expire on their own.
+- **Invalidate on commit**: otherwise a concurrent request can re-cache the old data before the new data
+  is visible, for a whole TTL.
+- **Cache staleness is a product decision**: an edited event must show at once; a seat count 30s stale
+  is fine, because booking is decided in Postgres.
+
+### Decisions and tradeoffs
+- Subqueries over a denormalized `available_seats` counter: no extra writes on the hottest row.
+  Revisit if events grow to thousands of seats each.
+- Own keyset paginator over DRF's CursorPagination: DRF positions on the first ordering field plus an
+  offset among ties; many events start at the same hour.
+- Rejected indexes: `bookings(user, created_at)` (0.9 ms without it) and `seats(event, status)`
+  (no measurable gain, costs writes and HOT updates).
+- Cache only the public, user-independent endpoints. Seat map never cached (people choose seats from it).
+- Signals for invalidation, so the admin and shell invalidate too. They don't fire for `.update()` and
+  `bulk_create`; our only bulk writes touch seats, which may be stale by design.
+
+### Shortcuts (and the real-world version)
+- No cache stampede protection: when a popular entry expires, many requests rebuild it at once. Real:
+  a short lock so one request rebuilds while others serve the old copy, or early randomised refresh.
+- No HTTP caching (ETag, Cache-Control) or CDN. Real: the public list could sit behind a CDN with a short max-age.
+- Keyset pagination is forward-only (no `previous`).
+- The perf data is uniform (every venue 10x20, round-hour start times). Real data is skewed; check plans
+  on a copy of production.
+- `seed_perf_data` and `perf_report` need a database whose name contains "perf"; the report itself only reads.
+
+### Interview Q&A
+1. **How did you find and fix N+1 queries?** A test helper calls every list endpoint with 1 row and with 5
+   and fails if the query count differs, printing the queries. Removing `select_related("payment", "ticket")`
+   took "my bookings" from 2 queries to 12 for 5 rows; removing the venue prefetch, 3 to 7. Fixes:
+   select_related for forward and reverse one-to-ones, a sliced `Prefetch` with `to_attr` for the
+   venue's next three events.
+2. **Show me an index you added and prove it helped.** Partial index on `bookings(hold_expires_at) WHERE
+   status = 'pending'` for the sweeper. EXPLAIN ANALYZE on 200k bookings: a parallel seq scan reading 2,310
+   pages, 37 ms, became an index scan reading 59 pages, 0.49 ms. I also rejected two indexes because the
+   numbers didn't justify their write cost.
+3. **What was the biggest win?** Not an index. The event list used COUNT with GROUP BY, so Postgres joined
+   and counted 580,000 seat rows to return 20 events: 1.27 s. Moving the counts into correlated subqueries
+   made them run only for the 20 returned rows: 16 ms.
+4. **Why cursor pagination?** OFFSET builds and throws away every skipped row: page 100 took 1.6 s because
+   1,980 rows had their seat counts computed for nothing. A keyset cursor (starts_at, id) seeks straight
+   there: 13 ms on any page. It also doesn't repeat or skip rows when events are added, and needs no COUNT.
+5. **How do you invalidate the event cache?** Every key includes a version number stored in Redis. Saving
+   an event or venue changes the version after commit, so every cached list and detail becomes
+   unreachable at once, without finding keys. Seat counts aren't invalidated: they may be 30 s stale,
+   because invalidating on every booking would empty the cache at peak, and bookings are decided in
+   Postgres anyway.

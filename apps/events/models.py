@@ -14,7 +14,8 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import Count, F, Q
+from django.db.models import Count, F, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.core.models import TimeStampedModel
@@ -72,13 +73,31 @@ class EventQuerySet(models.QuerySet):
 
     def with_seat_counts(self):
         """
-        Add total_seats / available_seats in the same SQL query (COUNT ... GROUP BY),
-        instead of running two extra COUNT queries per event while serializing.
+        Add total_seats / available_seats in the same SQL query, as correlated subqueries.
+
+        Phase 2 used COUNT over a JOIN with GROUP BY. Correct, but to return the first 20
+        events Postgres had to join and count the seats of EVERY matching event before
+        sorting and limiting: 1.27s for a page on a million seats. A subquery in the SELECT
+        list is evaluated only for rows that survive the LIMIT, so each page counts the
+        seats of 20 events: 16ms on the same data (perf_report).
         """
         return self.annotate(
-            total_seats=Count("seats"),
-            available_seats=Count("seats", filter=Q(seats__status=Seat.Status.AVAILABLE)),
+            total_seats=_seat_count(),
+            available_seats=_seat_count(status=Seat.Status.AVAILABLE),
         )
+
+
+def _seat_count(**filters):
+    """SELECT COUNT(*) FROM events_seat WHERE event_id = <outer event> [AND filters]."""
+    seats = (
+        Seat.objects.filter(event=OuterRef("pk"), **filters)
+        .order_by()  # no ORDER BY inside the subquery
+        .values("event")  # GROUP BY event_id, so COUNT is per event
+        .annotate(n=Count("pk"))
+        .values("n")
+    )
+    # No seats at all: the subquery returns no row, i.e. NULL. Report 0 instead.
+    return Coalesce(Subquery(seats), 0)
 
 
 class Event(TimeStampedModel):
@@ -120,6 +139,17 @@ class Event(TimeStampedModel):
                 condition=Q(ends_at__gt=F("starts_at")), name="event_ends_after_start"
             ),
             models.CheckConstraint(condition=Q(price__gte=0), name="event_price_non_negative"),
+        ]
+        indexes = [
+            # The public listing: WHERE status = 'published' AND starts_at > now()
+            # ORDER BY starts_at, id. Partial, so drafts and cancelled events cost nothing,
+            # and in sort order, so Postgres reads the first page straight off the index
+            # and keyset pagination ((starts_at, id) > cursor) starts mid-index.
+            models.Index(
+                fields=["starts_at", "id"],
+                condition=Q(status="published"),
+                name="event_public_listing_idx",
+            ),
         ]
 
     def __str__(self):

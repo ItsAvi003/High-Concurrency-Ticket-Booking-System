@@ -13,6 +13,20 @@ class VenueSerializer(serializers.ModelSerializer):
         fields = ["id", "name", "city", "address", "rows", "seats_per_row", "capacity"]
 
 
+class VenueEventSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Event
+        fields = ["id", "title", "starts_at", "price"]
+
+
+class VenueWithEventsSerializer(VenueSerializer):
+    # Filled by the Prefetch in VenueViewSet.get_queryset (to_attr="upcoming_events").
+    upcoming_events = VenueEventSerializer(many=True, read_only=True)
+
+    class Meta(VenueSerializer.Meta):
+        fields = VenueSerializer.Meta.fields + ["upcoming_events"]
+
+
 class VenueSummarySerializer(serializers.ModelSerializer):
     class Meta:
         model = Venue

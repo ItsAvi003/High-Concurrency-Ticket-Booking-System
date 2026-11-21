@@ -10,6 +10,7 @@ from apps.bookings import services
 from apps.bookings.models import Booking
 from apps.bookings.serializers import BookingCreateSerializer, BookingSerializer
 from apps.core.idempotency import idempotent
+from apps.core.pagination import NewestFirstPagination
 from apps.core.throttling import BookingRateThrottle
 from apps.notifications.models import Ticket
 
@@ -36,9 +37,10 @@ class BookingViewSet(
     # Two layers: the queryset hides other users' bookings (404), and the object-level
     # permission would still refuse them if the queryset scoping were ever loosened.
     permission_classes = [IsOwnerOrAdminRole]
+    pagination_class = NewestFirstPagination  # keyset on (created_at, id)
 
     def get_queryset(self):
-        queryset = Booking.objects.select_related("seat__event").order_by("-created_at", "-id")
+        queryset = Booking.objects.select_related("seat__event", "payment", "ticket")
         if self.request.user.role != User.Role.ADMIN:
             queryset = queryset.filter(user=self.request.user)
         return queryset

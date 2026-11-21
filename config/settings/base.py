@@ -140,6 +140,10 @@ BOOKING_REDIS_COOLDOWN_SECONDS = 10
 # Live holds plus paid tickets, per user per event.
 BOOKING_MAX_TICKETS_PER_EVENT = env.int("BOOKING_MAX_TICKETS_PER_EVENT", default=6)
 
+# Public event list/detail cache (apps/events/cache.py). Edits invalidate at once; seat
+# counts may be this many seconds stale. 0 turns the cache off.
+EVENT_LISTING_CACHE_SECONDS = env.int("EVENT_LISTING_CACHE_SECONDS", default=30)
+
 # --- Rate limits (apps/core/throttling.py) ------------------------------------------
 # Per user when logged in, per IP otherwise. Sliding window, enforced in Redis.
 RATE_LIMITS = {

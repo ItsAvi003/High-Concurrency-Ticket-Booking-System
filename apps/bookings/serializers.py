@@ -27,6 +27,10 @@ class BookedEventSerializer(serializers.ModelSerializer):
 class BookingSerializer(serializers.ModelSerializer):
     seat = BookedSeatSerializer(read_only=True)
     event = BookedEventSerializer(source="seat.event", read_only=True)
+    # From the reverse one-to-one relations booking.payment and booking.ticket. Views must
+    # select_related("payment", "ticket"), or each booking costs two more queries.
+    payment_status = serializers.SerializerMethodField()
+    ticket_ready = serializers.SerializerMethodField()
 
     class Meta:
         model = Booking
@@ -37,7 +41,19 @@ class BookingSerializer(serializers.ModelSerializer):
             "hold_expires_at",
             "seat",
             "event",
+            "payment_status",
+            "ticket_ready",
             "created_at",
             "updated_at",
         ]
         read_only_fields = fields
+
+    # A reverse one-to-one with no row raises RelatedObjectDoesNotExist, a subclass of
+    # AttributeError, so getattr(..., None) is the idiomatic "or nothing".
+    def get_payment_status(self, booking) -> str | None:
+        payment = getattr(booking, "payment", None)
+        return payment.status if payment else None
+
+    def get_ticket_ready(self, booking) -> bool:
+        ticket = getattr(booking, "ticket", None)
+        return bool(ticket and ticket.pdf)

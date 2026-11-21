@@ -39,12 +39,12 @@ not this project. Set `BUILDX_BAKE_ENTITLEMENTS_FS=0` in your environment before
 | GET    | `/api/v1/users/`              | List users (admin role)             |
 | PATCH  | `/api/v1/users/<id>/role/`    | Change a user's role (admin role)   |
 | GET    | `/api/v1/venues/`             | List venues (public); POST/PATCH/DELETE admin role |
-| GET    | `/api/v1/events/`             | Published upcoming events (public). Filters: `city`, `starts_after`, `starts_before` |
+| GET    | `/api/v1/events/`             | Published upcoming events (public, cached). Filters: `city`, `starts_after`, `starts_before`. Keyset-paginated: follow `next` |
 | GET    | `/api/v1/events/<id>/`        | Event detail (public)               |
 | GET    | `/api/v1/events/<id>/seats/`  | Seat map (public). Filter: `status`; `page_size` up to 1000 |
 | CRUD   | `/api/v1/organizer/events/`   | Organizer's own events (admin sees all). Only drafts can be deleted |
 | POST   | `/api/v1/bookings/`           | `{"seat": id}` -> 201 and a 10-minute hold, 409 if taken, 400 if event not bookable |
-| GET    | `/api/v1/bookings/`           | Your bookings (admin: all)          |
+| GET    | `/api/v1/bookings/`           | Your bookings, newest first, with `payment_status` and `ticket_ready` (admin: all). Keyset-paginated |
 | POST   | `/api/v1/bookings/<id>/cancel/` | Cancel a pending booking, freeing the seat (idempotent) |
 | GET    | `/api/v1/bookings/<id>/ticket/` | The PDF ticket of a paid booking (404 until generated) |
 | POST   | `/api/v1/payments/`           | `{"booking": id}` -> Razorpay order for Checkout (201 new, 200 existing) |
@@ -172,6 +172,27 @@ plus paid) per user per event, enforced in Postgres with an advisory lock. Under
 simultaneous requests with a limit of 10, this limiter allowed exactly 10; DRF's built-in
 throttle allowed 50.
 
+## Performance
+
+Measured with EXPLAIN ANALYZE on 1,000,000 seats and 200,000 bookings; method, plans and
+rejected indexes in [docs/performance.md](docs/performance.md).
+
+| | Before | After | Change |
+|-|-------:|------:|--------|
+| Event list, page 1 | 1,268 ms | 13.6 ms | seat counts as subqueries, not `COUNT ... GROUP BY` |
+| Event list, page 100 | 1,589 ms | 13.4 ms | keyset pagination, not `OFFSET` |
+| Hold sweep | 37.0 ms | 0.49 ms | partial index on pending holds |
+| `GET /events/` | 33.5 ms | 4.8 ms | Redis response cache |
+
+- **No N+1s:** `apps/core/tests/test_query_counts.py` checks that every list endpoint runs the
+  same number of queries for 1 row and for 5. The event list is 1 query; "my bookings" is 2.
+- **Keyset pagination** on the event list and bookings: `(starts_at, id) > cursor`, no `COUNT(*)`,
+  stable while rows are added. The seat map keeps page numbers, since it needs a total.
+- **Cache:** event list and detail in Redis for 30s (`EVENT_LISTING_CACHE_SECONDS`). Any event or
+  venue save invalidates at once (a version key, bumped on commit); seat counts may lag by up to
+  the TTL. Fails open if Redis is down.
+- **Indexes** are built with `CREATE INDEX CONCURRENTLY`, so migrations don't block writes.
+
 ## Progress
 
 - [x] Phase 0: Project foundation
@@ -181,5 +202,5 @@ throttle allowed 50.
 - [x] Phase 4: Seat hold with expiry
 - [x] Phase 5: Idempotent payment flow (Razorpay)
 - [x] Phase 6: Async work and reliability
-- [ ] Phase 7: Performance
+- [x] Phase 7: Performance
 - [ ] Phase 8: Production readiness

@@ -1,12 +1,16 @@
+from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
 
 from apps.accounts.models import User
 from apps.accounts.permissions import IsAdminRole, IsOrganizer
 from apps.core.exceptions import Conflict
+from apps.core.pagination import EventListPagination
+from apps.events import cache
 from apps.events.models import Event, Seat, Venue
 from apps.events.serializers import (
     EventFilterSerializer,
@@ -15,7 +19,10 @@ from apps.events.serializers import (
     PublicEventListSerializer,
     SeatSerializer,
     VenueSerializer,
+    VenueWithEventsSerializer,
 )
+
+UPCOMING_EVENTS_PER_VENUE = 3
 
 
 class SeatPagination(PageNumberPagination):
@@ -29,8 +36,29 @@ class SeatPagination(PageNumberPagination):
 class VenueViewSet(viewsets.ModelViewSet):
     """Anyone can read venues; only platform admins can create, edit or delete them."""
 
-    queryset = Venue.objects.order_by("city", "name")
-    serializer_class = VenueSerializer
+    def get_queryset(self):
+        queryset = Venue.objects.order_by("city", "name")
+        if self.action in ("list", "retrieve"):
+            # Each venue shows its next few events. Without this, the serializer would run
+            # one query per venue (N+1). prefetch_related runs ONE extra query for all the
+            # venues on the page and attaches the results in Python. The slice becomes a
+            # window function (ROW_NUMBER() OVER (PARTITION BY venue_id ...) <= 3), so it
+            # means "3 per venue", not "3 in total".
+            queryset = queryset.prefetch_related(
+                Prefetch(
+                    "events",
+                    queryset=Event.objects.publicly_visible().order_by("starts_at", "id")[
+                        :UPCOMING_EVENTS_PER_VENUE
+                    ],
+                    to_attr="upcoming_events",
+                )
+            )
+        return queryset
+
+    def get_serializer_class(self):
+        if self.action in ("list", "retrieve"):
+            return VenueWithEventsSerializer
+        return VenueSerializer
 
     def get_permissions(self):
         if self.request.method in permissions.SAFE_METHODS:
@@ -41,11 +69,13 @@ class VenueViewSet(viewsets.ModelViewSet):
 class PublicEventViewSet(viewsets.ReadOnlyModelViewSet):
     """
     GET /events/            published, upcoming events (filters: city, starts_after, starts_before)
-    GET /events/<id>/       one of them
-    GET /events/<id>/seats/ its seat map (filter: status)
+                            keyset-paginated (follow "next"), cached (X-Cache: HIT/MISS)
+    GET /events/<id>/       one of them, cached
+    GET /events/<id>/seats/ its seat map (filter: status), not cached, page-numbered
     """
 
     permission_classes = [AllowAny]
+    pagination_class = EventListPagination
 
     def get_queryset(self):
         queryset = (
@@ -74,6 +104,24 @@ class PublicEventViewSet(viewsets.ReadOnlyModelViewSet):
         if self.action == "retrieve":
             return PublicEventDetailSerializer
         return PublicEventListSerializer
+
+    def list(self, request, *args, **kwargs):
+        def build():
+            return super(PublicEventViewSet, self).list(request, *args, **kwargs).data
+
+        return self._cached_response(request, build)
+
+    def retrieve(self, request, *args, **kwargs):
+        def build():
+            return super(PublicEventViewSet, self).retrieve(request, *args, **kwargs).data
+
+        return self._cached_response(request, build)
+
+    @staticmethod
+    def _cached_response(request, build):
+        # Errors (400 for bad filters, 404) are raised inside build() and never cached.
+        data, outcome = cache.cached(request, build)
+        return Response(data, headers={"X-Cache": outcome})
 
     @action(detail=True, methods=["get"])
     def seats(self, request, pk=None):

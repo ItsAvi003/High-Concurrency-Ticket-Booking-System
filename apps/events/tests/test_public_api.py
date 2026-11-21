@@ -62,6 +62,16 @@ def test_available_seats_reflects_booked_seats(api_client, make_event):
     assert (item["total_seats"], item["available_seats"]) == (12, 7)
 
 
+def test_event_without_seats_reports_zero_not_null(api_client, make_event):
+    # A COUNT subquery that finds no rows returns NULL; the API promises numbers.
+    event = make_event()
+    Seat.objects.filter(event=event).delete()
+
+    item = api_client.get(LIST_URL).json()["results"][0]
+
+    assert (item["total_seats"], item["available_seats"]) == (0, 0)
+
+
 def test_filter_by_city_is_case_insensitive(api_client, make_event, make_venue):
     pune = make_event(venue=make_venue(city="Pune"))
     make_event(venue=make_venue(city="Mumbai"))
@@ -96,13 +106,14 @@ def test_invalid_filter_value_is_400(api_client):
 def test_list_query_count_does_not_grow_with_number_of_events(
     api_client, make_event, django_assert_num_queries
 ):
-    # Guards against N+1: venue is JOINed and seat counts are aggregated in SQL.
+    # Guards against N+1: venue is JOINed and seat counts are subqueries in the same SELECT.
     for _ in range(8):
         make_event()
 
-    # Exactly 2, whether there is 1 event or 8: COUNT(*) for the paginator + the page query.
-    # Without select_related/annotate this would be 2 + 3 queries per event.
-    with django_assert_num_queries(2):
+    # Exactly 1, whether there is 1 event or 8: keyset pagination needs no COUNT(*), and
+    # the cache lives in Redis, not the database. Without select_related and the count
+    # subqueries this would be 1 + 3 queries per event.
+    with django_assert_num_queries(1):
         response = api_client.get(LIST_URL)
 
     assert len(response.json()["results"]) == 8
