@@ -10,6 +10,7 @@ from apps.accounts.models import User
 from apps.accounts.permissions import IsAdminRole, IsOrganizer
 from apps.core.exceptions import Conflict
 from apps.core.pagination import EventListPagination
+from apps.core.schema import schema_generation
 from apps.events import cache
 from apps.events.models import Event, Seat, Venue
 from apps.events.serializers import (
@@ -149,6 +150,8 @@ class OrganizerEventViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOrganizer]
 
     def get_queryset(self):
+        if schema_generation(self):
+            return Event.objects.none()
         queryset = Event.objects.with_seat_counts().order_by("-created_at", "-id")
         if self.request.user.role != User.Role.ADMIN:
             queryset = queryset.filter(organizer=self.request.user)

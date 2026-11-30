@@ -1,197 +1,247 @@
 # High-Concurrency Ticket Booking System
 
-Django + DRF + PostgreSQL + Redis + Celery backend that sells the last seat exactly once.
-See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the goals and [LEARNING_NOTES.md](LEARNING_NOTES.md)
-for per-phase design notes.
+[![CI](https://github.com/ItsAvi003/High-Concurrency-Ticket-Booking-System/actions/workflows/ci.yml/badge.svg)](https://github.com/ItsAvi003/High-Concurrency-Ticket-Booking-System/actions/workflows/ci.yml)
+
+A Django + DRF + PostgreSQL + Redis + Celery backend that sells the last seat exactly once:
+under 100 simultaneous buyers, with Redis down, when a worker crashes, when a payment
+webhook arrives five times or after the hold has expired.
+
+**In numbers**
+
+- 100 parallel requests for 10 seats: exactly 10 sold, 90 clean 409s, for both locking strategies.
+- Load test, 300 users for 3 minutes through Nginx: 54,019 requests, 0 failures, p95 85 ms, and
+  a post-run integrity check with 0 violations ([docs/load-test.md](docs/load-test.md)).
+- Event list on 1,000,000 seats: 1,268 ms down to 13.6 ms; hold sweep 37 ms down to 0.49 ms
+  ([docs/performance.md](docs/performance.md)).
+- 433 tests, 97% coverage, CI on every push.
+
+Per-phase design notes and interview Q&A: [LEARNING_NOTES.md](LEARNING_NOTES.md). Goals:
+[PROJECT_SPEC.md](PROJECT_SPEC.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    client([Browser or app]) -->|HTTPS| nginx
+    razorpay([Razorpay]) -->|signed webhooks| nginx
+    nginx["Nginx<br/>static files, request id,<br/>real client IP"] --> web
+    web["gunicorn + Django/DRF<br/>3 workers x 4 threads"]
+    web -->|"row locks, constraints<br/>(source of truth)"| pg[("PostgreSQL 17")]
+    web -->|"hold filter, rate limits,<br/>response cache, task queue"| redis[("Redis 7")]
+    web -->|orders| rzpapi([Razorpay API])
+    beat["Celery beat<br/>(schedules)"] --> redis
+    redis -->|broker| worker["Celery worker<br/>PDFs, email, refunds, sweeps"]
+    worker --> pg
+    worker -->|refunds| rzpapi
+    worker -->|SMTP| mail([Mail server])
+    worker --> media[("Ticket PDFs<br/>shared volume")]
+    web --> media
+```
+
+**Who decides what.** Postgres is the only source of truth. Redis and Celery make things faster
+and tidier, and the system stays correct without either:
+
+| Component | Job | If it's down |
+|-----------|-----|--------------|
+| Postgres | Seat locks, version checks, unique and check constraints, all money state | No bookings; `/health/ready/` returns 503 |
+| Redis | Rejects requests for held seats early, rate limits, caches the event list, Celery broker | Bookings go straight to Postgres (about 20x slower to reject); no rate limits or cache; readiness 200 "degraded" |
+| Celery | Ticket PDFs, emails, refunds, expiring holds | Seats stay sellable (buyers retire expired holds themselves); emails and refunds wait for the sweeps |
+
+### Buying a seat
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Buyer
+    participant A as Django
+    participant R as Redis
+    participant P as Postgres
+    participant Z as Razorpay
+    participant W as Celery worker
+    U->>A: POST /bookings/ {seat} + Idempotency-Key
+    A->>R: SET seat_hold:{id} NX EX 10 (claim)
+    A->>P: SELECT seat FOR UPDATE, check, mark held, INSERT booking (pending)
+    A->>R: key now lasts as long as the 10-minute hold
+    A-->>U: 201 pending, hold_expires_at
+    U->>A: POST /payments/ {booking}
+    A->>Z: create order
+    A-->>U: order for Razorpay Checkout
+    U->>Z: pays
+    Z->>A: webhook payment.captured (HMAC-signed, maybe repeated)
+    A->>P: one transaction: store event id (unique), lock seat/booking/payment, confirm
+    A-->>Z: 200 (a repeat gets 200 "duplicate")
+    A->>W: on commit: generate ticket PDF, then email it
+```
 
 ## Quick start
 
 Requires Docker Desktop.
 
 ```bash
+# Development: auto-reload, readable logs, emails printed by the worker
 cp .env.example .env
-docker compose up --build          # web on http://localhost:8000
-curl http://localhost:8000/health/ready/
-docker compose run --rm web pytest # test suite against real Postgres + Redis
-docker compose exec web python manage.py createsuperuser   # gets role=admin
+docker compose up --build                          # http://localhost:8000/api/docs/
+docker compose run --rm web pytest                 # 433 tests against real Postgres + Redis
+docker compose run --rm web pytest -m "not concurrency"   # fast loop, skips threaded tests
+docker compose exec web python manage.py createsuperuser  # gets role=admin
+
+# Production-shaped: Nginx + gunicorn + prod settings + JSON logs, on http://localhost:8080
+cp .env.prod.example .env.prod                     # set DJANGO_SECRET_KEY and passwords
+docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-Roles: `user` books tickets, `organizer` manages events, `admin` manages the platform.
-Send the access token as `Authorization: Bearer <token>`.
+API docs: Swagger UI at `/api/docs/`, ReDoc at `/api/redoc/`, OpenAPI schema at `/api/schema/`.
+Log in with `POST /api/v1/auth/token/`, then send `Authorization: Bearer <access>`.
 
 **Docker on Windows:** if a build fails with `additional privileges requested: pass
-"--allow=fs.read=docker\\django\\Dockerfile"`, that's a buildx 0.38 issue with Windows paths,
-not this project. Set `BUILDX_BAKE_ENTITLEMENTS_FS=0` in your environment before building
-(`$env:BUILDX_BAKE_ENTITLEMENTS_FS="0"` in PowerShell, `export BUILDX_BAKE_ENTITLEMENTS_FS=0` in Git Bash).
+"--allow=fs.read=docker\\django\\Dockerfile"`, that's a buildx 0.38 issue with Windows paths.
+Set `BUILDX_BAKE_ENTITLEMENTS_FS=0` before building (`$env:BUILDX_BAKE_ENTITLEMENTS_FS="0"` in
+PowerShell, `export BUILDX_BAKE_ENTITLEMENTS_FS=0` in Git Bash).
 
-## Endpoints so far
+## API
 
-| Method | Path             | Purpose                                         |
-|--------|------------------|-------------------------------------------------|
-| GET    | `/health/live/`  | Liveness: process is up, no dependency checks   |
-| GET    | `/health/ready/` | Readiness: 503 if Postgres is down; 200 "degraded" if only Redis is |
-| -      | `/admin/`        | Django admin                                    |
-| POST   | `/api/v1/auth/register/`      | Sign up (always role `user`)        |
-| POST   | `/api/v1/auth/token/`         | Login: email + password -> access + refresh JWT |
-| POST   | `/api/v1/auth/token/refresh/` | New access + rotated refresh token  |
-| POST   | `/api/v1/auth/logout/`        | Blacklist a refresh token           |
-| GET    | `/api/v1/auth/me/`            | Current user (any role)             |
-| GET    | `/api/v1/users/`              | List users (admin role)             |
-| PATCH  | `/api/v1/users/<id>/role/`    | Change a user's role (admin role)   |
-| GET    | `/api/v1/venues/`             | List venues (public); POST/PATCH/DELETE admin role |
-| GET    | `/api/v1/events/`             | Published upcoming events (public, cached). Filters: `city`, `starts_after`, `starts_before`. Keyset-paginated: follow `next` |
-| GET    | `/api/v1/events/<id>/`        | Event detail (public)               |
-| GET    | `/api/v1/events/<id>/seats/`  | Seat map (public). Filter: `status`; `page_size` up to 1000 |
-| CRUD   | `/api/v1/organizer/events/`   | Organizer's own events (admin sees all). Only drafts can be deleted |
-| POST   | `/api/v1/bookings/`           | `{"seat": id}` -> 201 and a 10-minute hold, 409 if taken, 400 if event not bookable |
-| GET    | `/api/v1/bookings/`           | Your bookings, newest first, with `payment_status` and `ticket_ready` (admin: all). Keyset-paginated |
-| POST   | `/api/v1/bookings/<id>/cancel/` | Cancel a pending booking, freeing the seat (idempotent) |
-| GET    | `/api/v1/bookings/<id>/ticket/` | The PDF ticket of a paid booking (404 until generated) |
-| POST   | `/api/v1/payments/`           | `{"booking": id}` -> Razorpay order for Checkout (201 new, 200 existing) |
-| GET    | `/api/v1/payments/<id>/`      | Your payment's status               |
-| POST   | `/api/v1/payments/verify/`    | Checkout's signed result -> confirms the booking |
-| POST   | `/api/v1/payments/webhooks/razorpay/` | Razorpay server-to-server events (signature-checked) |
-| GET    | `/api/v1/payments/checkout/`  | DEBUG only: a page that opens real test-mode Checkout |
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/health/live/`, `/health/ready/` | Liveness (no dependencies); readiness (503 if Postgres is down, 200 "degraded" if only Redis is) |
+| POST | `/api/v1/auth/register/` | Sign up (always role `user`) |
+| POST | `/api/v1/auth/token/`, `token/refresh/`, `logout/` | JWT login, rotation, refresh-token blacklist |
+| GET | `/api/v1/auth/me/` | Current user |
+| GET, PATCH | `/api/v1/users/`, `/users/<id>/role/` | Admin: list users, change roles |
+| GET (+ admin writes) | `/api/v1/venues/` | Venues, each with its next 3 events |
+| GET | `/api/v1/events/`, `/events/<id>/` | Published upcoming events: cached, keyset-paginated, filters `city`, `starts_after`, `starts_before` |
+| GET | `/api/v1/events/<id>/seats/` | Live seat map, filter `status` |
+| CRUD | `/api/v1/organizer/events/` | An organizer's own events (draft -> published -> cancelled) |
+| POST | `/api/v1/bookings/` | Hold a seat for 10 minutes. 201, 409 taken or ticket limit, 429 rate limit |
+| GET | `/api/v1/bookings/`, `/bookings/<id>/` | Your bookings with `payment_status`, `ticket_ready` |
+| POST | `/api/v1/bookings/<id>/cancel/` | Release a pending hold (idempotent) |
+| GET | `/api/v1/bookings/<id>/ticket/` | The PDF ticket, with a signed QR code |
+| POST | `/api/v1/payments/` | Razorpay order for a held booking (one per booking) |
+| POST | `/api/v1/payments/verify/` | Checkout's signed result |
+| POST | `/api/v1/payments/webhooks/razorpay/` | Razorpay events, HMAC-verified, exactly-once |
 
-`POST /bookings/` and `POST /payments/` accept an `Idempotency-Key` header: a retry with the
-same key replays the first response (`Idempotent-Replayed: true`) instead of acting again.
+`POST /bookings/` and `POST /payments/` take an optional `Idempotency-Key` header: a retry with
+the same key replays the first response (`Idempotent-Replayed: true`) instead of acting again.
 
-## Concurrency: selling the last seat exactly once
+## How the hard parts work
 
-Two strategies in [apps/bookings/services.py](apps/bookings/services.py), chosen by
-`BOOKING_LOCK_STRATEGY`:
+**The last seat.** Two strategies in [apps/bookings/services.py](apps/bookings/services.py):
+pessimistic (default, `SELECT ... FOR UPDATE OF "events_seat"`) and optimistic (version column,
+compare-and-swap UPDATE, bounded retries). Beneath both, a partial unique index allows at most one
+active booking per seat, so even a bug in the locking can't double-sell. A deliberately naive version
+in the tests lets 19 of 20 parallel requests through its availability check; only the index stops it.
 
-- **pessimistic** (default): `SELECT ... FOR UPDATE OF "events_seat"`, then check and write.
-- **optimistic**: read `version`, then `UPDATE ... WHERE version = <read>`; on 0 rows re-read
-  (up to 3 attempts).
+**Holds.** A booking starts `pending` and owns its seat until `hold_expires_at`. Redis keys
+(`SET NX`, Lua compare-and-delete, a circuit breaker) reject doomed requests early but never
+authorize anything. Expiry is decided by the timestamp: a buyer who finds an expired hold retires it
+in the same transaction, and a Celery sweep (with `SKIP LOCKED`) tidies the rest.
 
-Underneath both, a partial unique index (`seat_id WHERE status IN ('pending','confirmed')`)
-makes a double booking impossible even if the application logic were wrong.
+**Payments.** Razorpay orders, Checkout signature verification, and webhooks (HMAC over the raw
+body, constant-time compare, fail closed). A webhook's event id is stored under a unique constraint
+in the same transaction as its effects: exactly-once processing. A state machine makes repeats and
+out-of-order events no-ops. Money that arrives after the hold ended either gets the seat (if still
+free) or is refunded by a Celery task. `PAYMENTS_GATEWAY=fake` plus `manage.py simulate_payment`
+runs the whole flow without a Razorpay account.
 
-Proof: `test_100_parallel_requests_for_10_seats_sell_exactly_10` fires 100 parallel HTTP
-requests (100 threads, 100 DB connections) at 10 seats: exactly 10 x 201 and 90 x 409, for both
-strategies. A deliberately naive check-then-act version in the same file lets 19 of 20
-requests pass the availability check for a single seat; only the DB index stops it.
+**Background work.** Ticket PDF, then email, as a Celery chain queued on commit. `acks_late`,
+`reject_on_worker_lost` and prefetch 1, so a worker killed mid-task loses nothing (tested live with
+`SIGKILL`); every task is safe to run twice. Retries use exponential backoff with jitter, only for
+errors that can go away; permanent refund failures become `refund_failed` for a person. Sweeps
+every 15 minutes catch anything lost.
 
-`python manage.py compare_locking --requests 100 --rounds 5` (median of 5, local Docker).
-`redis+db` is the real entry point: the Redis filter in front of the default strategy.
+**Limits.** Atomic sliding-window rate limits in Redis (one Lua script; under 50 simultaneous
+requests at a limit of 10 it allowed exactly 10, DRF's built-in throttle allowed 50). Per IP for
+login and signup, per user for bookings and payments, and the trusted proxy count is set explicitly
+so a fake `X-Forwarded-For` can't dodge a limit. At most 6 tickets per user per event, enforced in
+Postgres with an advisory lock.
 
-| scenario      | strategy    | booked | 409s | retries | wall ms | p50 ms | p95 ms |
-|---------------|-------------|-------:|-----:|--------:|--------:|-------:|-------:|
-| hot seat      | pessimistic |      1 |   99 |       0 |    1035 |    655 |    942 |
-| hot seat      | optimistic  |      1 |   99 |      99 |     947 |    655 |    849 |
-| hot seat      | redis+db    |      1 |   99 |       0 |     119 |     27 |     42 |
-| 10 seats      | pessimistic |     10 |   90 |       0 |     718 |    526 |    655 |
-| 10 seats      | optimistic  |     10 |   90 |      90 |     985 |    719 |    901 |
-| 10 seats      | redis+db    |     10 |   90 |       0 |     174 |     36 |    135 |
-| no contention | pessimistic |    100 |    0 |       0 |     817 |    715 |    761 |
-| no contention | optimistic  |    100 |    0 |       0 |     870 |    691 |    796 |
-| no contention | redis+db    |    100 |    0 |       0 |     892 |    799 |    850 |
+**Performance.** Seat counts as correlated subqueries (93x faster than `COUNT ... GROUP BY` on 1M
+seats), keyset pagination (page 100 as fast as page 1), two partial indexes built concurrently, a
+versioned Redis cache invalidated on commit, and a test that fails any list endpoint whose query
+count grows with its rows. Two candidate indexes were measured and rejected.
 
-The filter makes rejections about 20x faster and costs about 10% when there is nothing to
-reject. Latencies include 100 Python threads opening fresh connections at once, so compare
-rows, not absolutes.
+## Design decisions and tradeoffs
 
-## Holds: what each component is responsible for
+| Decision | Instead of | Why |
+|----------|-----------|-----|
+| Postgres decides; Redis and Celery only help | Redis as the hold store | Redis can lose data and has no constraints. Being wrong in Redis costs speed, never a double sale |
+| Pessimistic locking by default | Optimistic | Hot seats are the norm in ticketing; it was as fast or faster under contention and needs no retries |
+| Lock only the seat row (`FOR UPDATE OF`) | Plain `FOR UPDATE` with a JOIN | Plain FOR UPDATE also locks the event row, serializing every booking for an event |
+| Partial unique index as the last line | Trusting application code | Postgres refuses a second active booking whatever code path runs |
+| Lazy expiry + periodic sweep | A delayed task per hold | Correct with Celery down; a sweep heals itself, a lost delayed task doesn't |
+| Webhook dedupe in the same transaction as the effect | Dedupe first, process after | A crash between the two would mark an event done that never happened |
+| At-least-once emails | At-most-once | A duplicate email beats a missing ticket; exactly-once needs the provider's help |
+| Own sliding-window limiter | DRF throttling | DRF's read-modify-write lets concurrent requests through (measured 50 of 50) |
+| Limiter fails open, signatures fail closed | One policy for both | A limiter protects capacity; a signature protects money |
+| Subqueries for seat counts | Denormalized counter | 93x faster with no extra writes on the hottest rows |
+| Keyset pagination | OFFSET / DRF CursorPagination | OFFSET does work for skipped rows; DRF's cursor positions on the first field only |
+| Versioned cache keys, bump on commit | Deleting keys | One event appears in many cached pages; bumping before commit could re-cache old data |
+| Migrations as a one-off job | `migrate` on container start | Replicas never race, and nothing serves an unmigrated schema |
 
-A booking starts `pending` and holds its seat for 10 minutes (`hold_expires_at`).
+## How to scale to 10x
 
-| Component | Job | If it is down |
-|-----------|-----|---------------|
-| Postgres  | Decides whether a seat is held. Row lock, version check, partial unique index | No bookings: `/health/ready/` returns 503 |
-| Redis     | `seat_hold:<id>` key with a TTL: rejects doomed requests early | Bookings work through Postgres, about 20x slower to reject. Readiness says "degraded" |
-| Celery    | Every 60s, returns expired holds' seats to sale, so the seat map is accurate | Seats stay sellable: a buyer retires an expired hold on the spot. The seat map shows them as held until someone tries |
+Measured starting point ([docs/load-test.md](docs/load-test.md)): one web container with 3 workers
+saturates at about 670 requests/s, **CPU-bound in Python** (340% CPU) while **Postgres sits at 16%**.
+With 8 workers, the same laptop served 1,172 requests/s. In order:
 
-`test_100_parallel_requests_for_10_seats_with_redis_down` proves exactly 10 sell with no
-Redis at all, and `test_buyers_and_sweepers_racing_for_one_expired_hold` races 20 buyers
-against 5 sweepers.
+1. **More web processes and containers.** The web tier is stateless (JWT auth, no sessions, shared
+   Redis and Postgres), so put N containers behind a load balancer. This is the measured bottleneck.
+2. **PgBouncer before scaling out.** Each gunicorn thread holds a Postgres connection: 3 x 4 = 12 per
+   container, 120 for 10 containers, and every Postgres connection is a process. Transaction-mode
+   pooling works with this code: row locks and `pg_advisory_xact_lock` are transaction-scoped. Session
+   advisory locks or prepared statements would not survive it.
+3. **Serve reads closer to users.** The public event list is identical for everyone: add
+   `Cache-Control` and a CDN in front, so most reads never reach Django. Read replicas can serve the
+   seat map and lists, never booking decisions (replication lag).
+4. **Split Redis by job.** Broker (needs `noeviction` and persistence), cache (`allkeys-lru`), and holds
+   plus rate limits: one instance has to compromise between those eviction policies today.
+5. **Scale Celery separately**, with queues per task type, so a burst of emails can't delay refunds.
+6. **Flash sales beyond that.** Contention is already per seat, not one counter, and Redis sheds
+   doomed requests before Postgres. For a sale with 100x more buyers than seats, add a virtual waiting
+   room at the edge that admits buyers in batches.
+7. **Postgres last.** Vertical scaling first, then partitioning bookings by time and archiving past
+   events. The partial indexes already keep hot indexes small as tables grow.
+8. **Measure throughout.** Metrics (request rate, p95, pool usage, queue depth), tracing, and the
+   integrity check after every load test.
 
-## Data model
+## Testing and CI
+
+- **433 tests, 97% coverage** of application code ([pyproject.toml](pyproject.toml) lists what is
+  excluded and why). Real Postgres and Redis, no mocks for the database.
+- **Concurrency tests** (marked `concurrency` automatically): real threads, each with its own
+  Postgres connection, released together by a barrier.
+- **Mutation-checked**: each safety rule was deliberately broken to confirm a test fails.
+- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): ruff, migrations up to date, OpenAPI schema
+  with zero warnings, the full suite with a coverage threshold, `check --deploy`, and both production
+  images built.
+- **Operational commands**: `check_integrity` (booking invariants), `perf_report` and `seed_perf_data`
+  (EXPLAIN ANALYZE at scale), `compare_locking` (locking benchmark), `seed_loadtest` (Locust data),
+  `simulate_payment` (signed webhooks without Razorpay).
+
+## Known limitations
+
+- One booking is one seat (no multi-seat orders), one price per event, one currency.
+- No refunds for paid bookings initiated by users, and cancelling an event doesn't refund its tickets.
+- No payment reconciliation job against Razorpay's API (a webhook that never arrives and a closed tab
+  leave a paid-but-unrecorded payment until support steps in).
+- Ticket PDFs on a shared volume rather than object storage; no CDN.
+- Sweeps rather than a transactional outbox for lost tasks; emails can be duplicated in a crash window.
+- TLS is not terminated in the local production stack (`DJANGO_HTTPS=false`).
+
+## Project layout
 
 ```
-Venue (rows x seats_per_row)
-  └── Event (organizer, status: draft -> published -> cancelled)
-        └── Seat (row_number, number, price, status)   one row per seat per event
-              └── Booking (user, status, amount)        at most one active booking per seat
+apps/
+  accounts/       custom user, roles, JWT auth, permissions
+  events/         venues, events, seats; public and organizer APIs; listing cache
+  bookings/       locking strategies, holds (Redis), expiry, ticket limit
+  payments/       Razorpay client, webhooks, payment state machine, refunds
+  notifications/  ticket PDFs and confirmation emails
+  core/           health, request ids, idempotency keys, rate limiting, pagination, ops commands
+config/           settings (base/dev/prod/test), Celery, gunicorn, logging
+docker/           Dockerfile (app and nginx targets), nginx.conf
+docs/             performance.md, load-test.md
+loadtests/        Locust scenario
 ```
-
-## Payments (Razorpay)
-
-```
-POST /bookings/  ->  pending booking, seat held 10 min
-POST /payments/  ->  Razorpay order (one per booking, however many clicks)
-   Checkout in the browser
-     |-> POST /payments/verify/            (browser: HMAC of order_id|payment_id)
-     '-> POST /payments/webhooks/razorpay/ (Razorpay: HMAC of the raw body)
-            both -> record_capture(): lock seat, booking, payment; repeats are no-ops
-   confirmed, seat booked    |   or   refund owed -> Celery refund task
-```
-
-- Webhooks are processed exactly once: the event id is stored under a unique constraint in
-  the same transaction as its effects. Duplicates get `200 {"status": "duplicate"}`.
-- Out-of-order events are safe: a `payment.failed` arriving after a capture changes nothing.
-- Money that arrives after the hold ended: if nobody took the seat, the payer gets it; if
-  someone did, or the booking was cancelled, or the event was, the payment is refunded.
-
-**Without a Razorpay account** (`PAYMENTS_GATEWAY=fake`, the default): create the payment as
-normal, then pretend to be Razorpay:
-
-```bash
-docker compose exec web python manage.py simulate_payment <booking_id>            # capture
-docker compose exec web python manage.py simulate_payment <booking_id> --repeat 3 # retries
-docker compose exec web python manage.py simulate_payment <booking_id> --event payment.failed
-```
-
-**Real test mode**: in `.env`, set `PAYMENTS_GATEWAY=razorpay`, `RAZORPAY_KEY_ID`,
-`RAZORPAY_KEY_SECRET` (Dashboard, Test Mode, API Keys) and `RAZORPAY_WEBHOOK_SECRET`. Open
-http://localhost:8000/api/v1/payments/checkout/ and pay with card 4111 1111 1111 1111. For
-webhooks, expose port 8000 (for example `ngrok http 8000`), add
-`https://<tunnel>/api/v1/payments/webhooks/razorpay/` in Dashboard, Webhooks, with the same
-secret, and subscribe to `payment.captured`, `order.paid`, `payment.failed` and `refund.processed`.
-Automatic capture must be on (the test-mode default), since bookings are confirmed on capture.
-
-## Background work and reliability
-
-| Task | Runs | On failure |
-|------|------|------------|
-| `generate_ticket_pdf`, then `send_booking_confirmation` | After a payment is confirmed (`on_commit`, as a chain) | Retried with exponential backoff and jitter (up to 8 times, waits capped at 5 min); then `send_missing_confirmations` picks it up |
-| `refund_payment` | When money must go back | Temporary Razorpay errors (network, 5xx, 429) retried with backoff; permanent ones (other 4xx) set `refund_failed` and log CRITICAL; `retry_stuck_refunds` re-queues anything left pending |
-| `release_expired_holds` | Every minute | Next run picks up where it left off |
-| `send_missing_confirmations`, `retry_stuck_refunds` | Every 15 minutes | Safety nets for lost or exhausted tasks |
-| `purge_idempotency_keys`, `flush_expired_tokens` | Daily | Housekeeping |
-
-A worker killed mid-task loses nothing: `acks_late` + `reject_on_worker_lost` + prefetch 1 mean
-the message is acknowledged only after the task finishes, so it's delivered again, and every
-task is safe to repeat. Emails are at-least-once: a crash between sending and recording can
-send one twice, never zero times. The web request id is carried into task logs.
-
-**Limits.** `POST /bookings/`: 10/minute per user. Payments: 20/minute per user. Login and
-signup: 10/minute per IP. Each is an atomic sliding window in Redis (a 429 comes with
-`Retry-After`), and it fails open if Redis is down. Independently, at most 6 tickets (live holds
-plus paid) per user per event, enforced in Postgres with an advisory lock. Under 50
-simultaneous requests with a limit of 10, this limiter allowed exactly 10; DRF's built-in
-throttle allowed 50.
-
-## Performance
-
-Measured with EXPLAIN ANALYZE on 1,000,000 seats and 200,000 bookings; method, plans and
-rejected indexes in [docs/performance.md](docs/performance.md).
-
-| | Before | After | Change |
-|-|-------:|------:|--------|
-| Event list, page 1 | 1,268 ms | 13.6 ms | seat counts as subqueries, not `COUNT ... GROUP BY` |
-| Event list, page 100 | 1,589 ms | 13.4 ms | keyset pagination, not `OFFSET` |
-| Hold sweep | 37.0 ms | 0.49 ms | partial index on pending holds |
-| `GET /events/` | 33.5 ms | 4.8 ms | Redis response cache |
-
-- **No N+1s:** `apps/core/tests/test_query_counts.py` checks that every list endpoint runs the
-  same number of queries for 1 row and for 5. The event list is 1 query; "my bookings" is 2.
-- **Keyset pagination** on the event list and bookings: `(starts_at, id) > cursor`, no `COUNT(*)`,
-  stable while rows are added. The seat map keeps page numbers, since it needs a total.
-- **Cache:** event list and detail in Redis for 30s (`EVENT_LISTING_CACHE_SECONDS`). Any event or
-  venue save invalidates at once (a version key, bumped on commit); seat counts may lag by up to
-  the TTL. Fails open if Redis is down.
-- **Indexes** are built with `CREATE INDEX CONCURRENTLY`, so migrations don't block writes.
 
 ## Progress
 
@@ -203,4 +253,4 @@ rejected indexes in [docs/performance.md](docs/performance.md).
 - [x] Phase 5: Idempotent payment flow (Razorpay)
 - [x] Phase 6: Async work and reliability
 - [x] Phase 7: Performance
-- [ ] Phase 8: Production readiness
+- [x] Phase 8: Production readiness

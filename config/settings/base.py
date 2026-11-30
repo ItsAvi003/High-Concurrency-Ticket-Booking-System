@@ -35,6 +35,7 @@ INSTALLED_APPS = [
     # Third party
     "rest_framework",
     "rest_framework_simplejwt.token_blacklist",
+    "drf_spectacular",
     # Local apps
     "apps.core",
     "apps.accounts",
@@ -123,6 +124,25 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 20,
     "TEST_REQUEST_DEFAULT_FORMAT": "json",
     "EXCEPTION_HANDLER": "apps.core.exceptions.api_exception_handler",
+    # How many proxies in front of Django we trust to set X-Forwarded-For. Rate limits key on
+    # the client IP, so this is security-relevant: DRF's default (None) believes whatever
+    # X-Forwarded-For a client sends, and a fake header per request dodges every per-IP limit.
+    # 0 = use the TCP peer address (dev, no proxy). 1 = behind our Nginx, which overwrites
+    # the header with the real client address.
+    "NUM_PROXIES": env.int("DJANGO_NUM_PROXIES", default=0),
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+}
+
+# --- API docs (drf-spectacular) --------------------------------------------------------
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Ticket Booking API",
+    "DESCRIPTION": (
+        "Concurrency-safe seat booking: holds, payments, tickets. Authenticate with "
+        "`POST /api/v1/auth/token/`, then send `Authorization: Bearer <access>`."
+    ),
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_REQUEST": True,  # separate request/response shapes for read-only fields
 }
 
 # --- Booking ----------------------------------------------------------------------

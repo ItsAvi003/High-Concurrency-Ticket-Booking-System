@@ -6,6 +6,7 @@ from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
+from drf_spectacular.utils import extend_schema
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
@@ -13,6 +14,7 @@ from rest_framework.views import APIView
 
 from apps.bookings.models import Booking
 from apps.core.idempotency import idempotent
+from apps.core.schema import CONFLICT, IDEMPOTENCY_KEY, THROTTLED, schema_generation
 from apps.core.throttling import PaymentRateThrottle
 from apps.payments import gateway, services
 from apps.payments.models import Payment
@@ -33,6 +35,16 @@ class PaymentCreateView(APIView):
 
     throttle_classes = [PaymentRateThrottle]
 
+    @extend_schema(
+        request=PaymentCreateSerializer,
+        responses={
+            201: PaymentSerializer,
+            200: PaymentSerializer,
+            409: CONFLICT,
+            429: THROTTLED,
+        },
+        parameters=[IDEMPOTENCY_KEY],
+    )
     @idempotent("payments.create")
     def post(self, request):
         data = PaymentCreateSerializer(data=request.data)
@@ -50,6 +62,8 @@ class PaymentDetailView(generics.RetrieveAPIView):
     serializer_class = PaymentSerializer
 
     def get_queryset(self):
+        if schema_generation(self):
+            return Payment.objects.none()
         return Payment.objects.select_related("booking").filter(booking__user=self.request.user)
 
 
@@ -63,6 +77,9 @@ class CheckoutVerifyView(APIView):
 
     throttle_classes = [PaymentRateThrottle]
 
+    @extend_schema(
+        request=CheckoutResultSerializer, responses={200: PaymentSerializer, 429: THROTTLED}
+    )
     def post(self, request):
         data = CheckoutResultSerializer(data=request.data)
         data.is_valid(raise_exception=True)

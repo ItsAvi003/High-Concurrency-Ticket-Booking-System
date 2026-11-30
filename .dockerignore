@@ -8,3 +8,8 @@ __pycache__
 .ruff_cache
 .vscode
 .idea
+
+.env.prod
+media
+staticfiles
+loadtests/data

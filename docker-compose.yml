@@ -5,6 +5,7 @@ x-django: &django
   build:
     context: .
     dockerfile: docker/django/Dockerfile
+    target: app
     args:
       REQUIREMENTS: requirements/dev.txt
   env_file: .env

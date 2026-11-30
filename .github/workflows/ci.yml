@@ -1,0 +1,126 @@
+# Runs on every push to main and every pull request.
+#   lint    ruff check + format check
+#   test    migrations check, OpenAPI schema check, the full pytest suite with coverage
+#           against real Postgres 17 and Redis 7 (the concurrency tests need real databases)
+#   deploy  Django's production checklist (check --deploy)
+#   docker  builds both production images, so a broken Dockerfile fails the PR
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Test-only values; nothing here is a real secret.
+  DJANGO_SECRET_KEY: ci-only-secret-key-not-used-anywhere-else-0123456789abcdef
+  DATABASE_URL: postgres://booking:booking@localhost:5432/booking
+  REDIS_URL: redis://localhost:6379/0
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install "ruff==0.17.6"  # same pin as requirements/dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Postgres is started by hand rather than as a service container: services can't take
+      # server arguments, and the concurrency tests open ~110 connections at once (the default
+      # max_connections is 100).
+      - name: Start Postgres 17 with max_connections=200
+        run: |
+          docker run -d --name postgres -p 5432:5432 \
+            -e POSTGRES_USER=booking -e POSTGRES_PASSWORD=booking -e POSTGRES_DB=booking \
+            postgres:17-alpine -c max_connections=200
+          for i in $(seq 1 30); do
+            docker exec postgres pg_isready -U booking && exit 0
+            sleep 2
+          done
+          docker logs postgres
+          exit 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+      - run: pip install -r requirements/dev.txt
+
+      - name: Migrations are up to date with the models
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: OpenAPI schema generates without warnings
+        run: python manage.py spectacular --validate --fail-on-warn --file schema.yml
+
+      - name: Tests (fails under the coverage threshold in pyproject.toml)
+        run: pytest -p no:cacheprovider --cov --cov-report=term --cov-report=xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-and-schema
+          path: |
+            coverage.xml
+            schema.yml
+
+  deploy-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+      - run: pip install -r requirements/prod.txt
+      - name: Django production checklist
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.prod
+          DJANGO_ALLOWED_HOSTS: example.com
+        run: python manage.py check --deploy --fail-level ERROR
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the app image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/django/Dockerfile
+          target: app
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build the nginx image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/django/Dockerfile
+          target: nginx
+          push: false
+          cache-from: type=gha

@@ -1,4 +1,6 @@
 from django.http import FileResponse
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
@@ -11,6 +13,7 @@ from apps.bookings.models import Booking
 from apps.bookings.serializers import BookingCreateSerializer, BookingSerializer
 from apps.core.idempotency import idempotent
 from apps.core.pagination import NewestFirstPagination
+from apps.core.schema import CONFLICT, IDEMPOTENCY_KEY, THROTTLED, schema_generation
 from apps.core.throttling import BookingRateThrottle
 from apps.notifications.models import Ticket
 
@@ -40,6 +43,8 @@ class BookingViewSet(
     pagination_class = NewestFirstPagination  # keyset on (created_at, id)
 
     def get_queryset(self):
+        if schema_generation(self):
+            return Booking.objects.none()
         queryset = Booking.objects.select_related("seat__event", "payment", "ticket")
         if self.request.user.role != User.Role.ADMIN:
             queryset = queryset.filter(user=self.request.user)
@@ -51,6 +56,11 @@ class BookingViewSet(
             return [BookingRateThrottle()]
         return []
 
+    @extend_schema(
+        request=BookingCreateSerializer,
+        responses={201: BookingSerializer, 409: CONFLICT, 429: THROTTLED},
+        parameters=[IDEMPOTENCY_KEY],
+    )
     @idempotent("bookings.create")
     def create(self, request, *args, **kwargs):
         payload = BookingCreateSerializer(data=request.data)
@@ -58,11 +68,18 @@ class BookingViewSet(
         booking = services.book_seat(user=request.user, seat_id=payload.validated_data["seat"])
         return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)
 
+    @extend_schema(request=None, responses={200: BookingSerializer, 409: CONFLICT})
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         booking = services.cancel_booking(booking=self.get_object())
         return Response(BookingSerializer(booking).data)
 
+    @extend_schema(
+        responses={
+            (200, "application/pdf"): OpenApiTypes.BINARY,
+            404: OpenApiResponse(description="Not paid yet, or not generated yet."),
+        }
+    )
     @action(detail=True, methods=["get"])
     def ticket(self, request, pk=None):
         booking = self.get_object()  # 404 for other users' bookings

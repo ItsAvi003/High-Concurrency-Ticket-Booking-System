@@ -718,3 +718,84 @@ Condensed revision notes, one section per phase.
    unreachable at once, without finding keys. Seat counts aren't invalidated: they may be 30 s stale,
    because invalidating on every booking would empty the cache at peak, and bookings are decided in
    Postgres anyway.
+
+---
+
+## Phase 8: Production readiness
+
+### What exists
+- `docker-compose.prod.yml`: Nginx -> gunicorn -> Django, worker, beat, Postgres, Redis, and a
+  one-off `migrate` service everything else waits for. `.env.prod.example` documents its settings.
+- One Dockerfile, two targets: `app` (static files collected at build) and `nginx` (copies them).
+- `config/gunicorn.conf.py` (gthread, 3x4, timeouts, max_requests) and `docker/nginx/nginx.conf`
+  (forwarded headers, request id, static caching, gzip, upstream keepalive, DNS re-resolution).
+- drf-spectacular: `/api/docs/`, `/api/redoc/`, `/api/schema/`; validated with `--fail-on-warn`.
+- GitHub Actions: lint, tests with coverage on Postgres 17 + Redis 7, migrations and schema checks,
+  `check --deploy`, image builds. `concurrency` marker; 97% coverage, threshold 95%.
+- Locust scenario, `seed_loadtest`, `check_integrity`; results in `docs/load-test.md`.
+- Security fix: DRF `NUM_PROXIES` set explicitly (0 dev, 1 behind Nginx).
+
+### Concepts
+- **Reverse proxy**: one public entry point that handles slow clients, static files, TLS and headers,
+  so the application server only runs Python.
+- **X-Forwarded-For trust**: the header is client-controlled unless your proxy overwrites it. DRF's
+  `NUM_PROXIES=None` trusts it blindly, so a fake header per request dodges per-IP limits. Set the
+  number of trusted proxies, and make the edge proxy overwrite, not append.
+- **gunicorn models**: sync (one request per process), gthread (threads per process: good for I/O-bound
+  Django), async workers (gevent; needs care with C drivers). Concurrency = workers x threads.
+- **Each thread holds a DB connection**: capacity planning means counting connections, hence PgBouncer.
+- **max_requests**: recycle workers to contain memory leaks. Size it against real throughput.
+- **Keep-alive timeouts must nest**: the proxy's idle timeout must be shorter than the upstream's, or
+  the proxy sends requests on connections being closed. Proxies retry idempotent requests only, so the
+  failures show up as POSTs getting 502.
+- **Container DNS**: a recreated container gets a new IP; Nginx resolves upstream names once unless told
+  to re-resolve (`resolver` + `resolve`).
+- **Migrations as a separate step**: `depends_on: condition: service_completed_successfully`.
+- **Multi-stage builds**: build once, ship several images; static files baked into the version they belong to.
+- **ALLOWED_HOSTS**: Django rejects unknown Host headers (400), which blocks host-header attacks; internal
+  callers need their host name listed.
+- **OpenAPI from code**: the schema is generated from views and serializers; failing CI on warnings keeps
+  docs and code in step. Querysets that use `request.user` must handle schema generation (no user).
+- **CI design**: same database engines as production, the slow tests included, a coverage floor, and a
+  rehearsal in a clean container before trusting it.
+- **Load testing**: model real behaviour (think time) for latency; remove think time to find the ceiling;
+  make sure the load generator isn't the bottleneck; check correctness afterwards, not just status codes.
+- **Throughput vs latency at saturation**: once saturated, more users only means longer queues: latency
+  grows, throughput stays flat.
+
+### Decisions and tradeoffs
+- gthread 3x4: the app waits on Postgres and Redis most of the time; CPU-heavy work is in Celery.
+- Static files via Nginx, built into its image; media on a shared volume (S3 in real production).
+- Pre-issued tokens for the load test instead of weakening the login limit.
+- Coverage excludes developer tooling and other environments' settings, listed explicitly.
+- ruff pinned to one version, since new releases change rules and formatting and would break CI unannounced.
+- Local production stack over HTTP (`DJANGO_HTTPS=false`); defaults are HTTPS-only.
+
+### Shortcuts (and the real-world version)
+- No TLS locally. Real: certificates at Nginx or a cloud load balancer, `DJANGO_HTTPS=true`.
+- Single host. Real: an orchestrator (ECS, Kubernetes) running several web containers, managed Postgres
+  with backups, managed Redis.
+- No image registry or deploy job in CI (build only). Real: push tagged images, deploy with a rollout.
+- No metrics or tracing (Prometheus, OpenTelemetry) and no error tracker (Sentry).
+- Load test on one laptop, generator and system sharing CPUs; numbers are relative, not capacity figures.
+
+### Interview Q&A
+1. **How do you deploy this?** Built images (app and nginx from one multi-stage Dockerfile). A one-off
+   migrate job runs first; web, worker and beat start only after it succeeds. Nginx in front of
+   gunicorn (gthread, 3 workers x 4 threads), static files from Nginx, production settings and JSON logs
+   from environment variables, health checks gating startup.
+2. **What did the load test tell you?** 300 realistic users: 54,019 requests, 0 failures, p95 85 ms, and the
+   integrity check found 0 violations. Without think time one web container saturates around 670 requests/s
+   at 340% CPU while Postgres is at 16%, so the web tier is the bottleneck; 8 workers reached 1,172 requests/s.
+3. **Tell me about a production bug you found.** Under load, 11 POSTs got 502. Nginx had 273 connection
+   resets: gunicorn recycled workers every few seconds (max_requests too low for the throughput), and Nginx
+   kept idle upstream connections longer than gunicorn did, so it sometimes sent a request on a connection
+   being closed. Nginx retries GETs but not POSTs. Fixed by making Nginx's upstream keepalive shorter than
+   gunicorn's and raising max_requests: 0 failures on the rerun.
+4. **How did you make sure rate limits work behind a proxy?** I wrote a test first: a fake X-Forwarded-For on
+   each login attempt, and it got 5 of 5 attempts through, because DRF's default trusts the header. Setting
+   NUM_PROXIES (0 without a proxy, 1 behind Nginx) and having Nginx overwrite the header fixed it.
+5. **How would you scale to 10x?** Follow the bottleneck: more web processes and containers (stateless), PgBouncer
+   because each thread holds a connection, a CDN for the public event list, separate Redis instances for broker
+   and cache, separate Celery queues, a waiting room for extreme flash sales, and only then partitioning
+   Postgres, measuring at each step.

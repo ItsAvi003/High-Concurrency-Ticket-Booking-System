@@ -6,3 +6,30 @@ extend-exclude = ["*/migrations/*"]
 [tool.ruff.lint]
 # pycodestyle, pyflakes, isort, bugbear, pyupgrade, django-specific checks
 select = ["E", "F", "I", "B", "UP", "DJ"]
+
+[tool.coverage.run]
+source = ["apps", "config"]
+omit = [
+    "*/migrations/*",
+    "*/tests/*",
+    "config/asgi.py",
+    "config/wsgi.py",
+    "config/gunicorn.conf.py",
+    # Settings for other environments: prod is checked in CI by `check --deploy` instead.
+    "config/settings/dev.py",
+    "config/settings/prod.py",
+    # Developer tools run by hand against real stacks (benchmarks, load tests, seeding).
+    "apps/core/management/commands/seed_perf_data.py",
+    "apps/core/management/commands/perf_report.py",
+    "apps/core/management/commands/seed_loadtest.py",
+    "apps/bookings/management/commands/compare_locking.py",
+    "apps/payments/management/commands/simulate_payment.py",
+]
+branch = true
+
+[tool.coverage.report]
+show_missing = false
+skip_covered = true
+# CI fails if coverage drops below this. Set a little under the measured value, so a new
+# untested module fails the build but normal changes don't.
+fail_under = 95

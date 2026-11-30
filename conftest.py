@@ -18,6 +18,14 @@ from apps.events.services import create_event_with_seats
 DEFAULT_TEST_PASSWORD = "Str0ng-Test-Pass!"
 
 
+def pytest_collection_modifyitems(items):
+    """Mark every transaction=True test as `concurrency`, so `-m "not concurrency"` skips them."""
+    for item in items:
+        db_marker = item.get_closest_marker("django_db")
+        if db_marker is not None and db_marker.kwargs.get("transaction"):
+            item.add_marker(pytest.mark.concurrency)
+
+
 @pytest.fixture(autouse=True)
 def media_in_tmp(settings, tmp_path):
     """Files a test generates (ticket PDFs) go to a fresh temporary folder, never media/."""

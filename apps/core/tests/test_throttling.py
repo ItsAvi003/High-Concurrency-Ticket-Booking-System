@@ -71,6 +71,42 @@ def test_login_is_limited_per_ip_even_with_wrong_passwords(settings, api_client,
 
 
 @pytest.mark.django_db
+def test_a_fake_forwarded_for_header_cannot_dodge_the_login_limit(settings, api_client, customer):
+    # An attacker sends a different X-Forwarded-For on every request. Without a trusted proxy
+    # count, DRF would take that header as the client IP and give each guess a fresh limit.
+    settings.RATE_LIMITS = {**settings.RATE_LIMITS, "auth": "3/minute"}
+
+    statuses = [
+        api_client.post(
+            LOGIN_URL,
+            {"email": customer.email, "password": "guess"},
+            HTTP_X_FORWARDED_FOR=f"203.0.113.{i}",
+        ).status_code
+        for i in range(5)
+    ]
+
+    assert statuses == [401, 401, 401, 429, 429]
+
+
+@pytest.mark.django_db
+def test_behind_one_proxy_the_client_ip_comes_from_the_proxy(settings, api_client, customer):
+    # Nginx overwrites X-Forwarded-For with the real client address; with NUM_PROXIES = 1
+    # that address is what's limited, so two real clients get separate limits.
+    settings.REST_FRAMEWORK = {**settings.REST_FRAMEWORK, "NUM_PROXIES": 1}
+    settings.RATE_LIMITS = {**settings.RATE_LIMITS, "auth": "1/minute"}
+
+    def attempt(client_ip):
+        return api_client.post(
+            LOGIN_URL,
+            {"email": customer.email, "password": "guess"},
+            HTTP_X_FORWARDED_FOR=client_ip,
+        ).status_code
+
+    assert [attempt("198.51.100.1"), attempt("198.51.100.1")] == [401, 429]
+    assert attempt("198.51.100.2") == 401
+
+
+@pytest.mark.django_db
 def test_window_slides(settings, client_for, customer, seats):
     settings.RATE_LIMITS = {**settings.RATE_LIMITS, "bookings": "2/second"}
     client = client_for(customer)

@@ -1,0 +1,110 @@
+# Production-shaped stack, runnable locally:
+#
+#   cp .env.prod.example .env.prod      # then set a real DJANGO_SECRET_KEY
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   open http://localhost:8080/api/docs/
+#
+# Differences from docker-compose.yml (dev): gunicorn instead of runserver, Nginx in front,
+# prod settings, no source bind-mount (code is baked into the image), JSON logs, migrations
+# as a one-off job, and only Nginx publishes a port.
+
+name: booking-prod
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/django/Dockerfile
+    target: app
+  image: booking-app:prod
+  env_file: .env.prod
+  environment:
+    DJANGO_SETTINGS_MODULE: config.settings.prod
+  volumes:
+    - media:/app/media  # ticket PDFs: written by the worker, served by web
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "max_connections=200"]
+    env_file: .env.prod
+    volumes:
+      - postgres_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # Runs once and exits. Everything else waits for it to succeed, so no container ever
+  # serves requests against an unmigrated schema, and replicas never race to migrate.
+  migrate:
+    <<: *app
+    command: python manage.py migrate --noinput
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live/', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    <<: *app
+    command: celery -A config worker --loglevel=info --concurrency=2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  beat:
+    <<: *app
+    command: celery -A config beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  nginx:
+    build:
+      context: .
+      dockerfile: docker/django/Dockerfile
+      target: nginx
+    image: booking-nginx:prod
+    ports:
+      - "8080:80"
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_prod:
+  media:
